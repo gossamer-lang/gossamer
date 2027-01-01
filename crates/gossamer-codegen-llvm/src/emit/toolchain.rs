@@ -318,11 +318,22 @@ fn emits_elf(triple: &str) -> bool {
 /// through `-mllvm`.
 pub(super) fn llvm_pass_options(triple: &str, profile: OptProfile) -> Vec<&'static str> {
     let mut options = Vec::new();
-    if matches!(profile, OptProfile::Release) && disable_loop_idiom_for_target(triple) {
-        options.push("-disable-loop-idiom-all");
+    if matches!(profile, OptProfile::Release) {
+        if disable_loop_idiom_for_target(triple) {
+            options.push("-disable-loop-idiom-all");
+        }
+        options.push(MEMORY_DEPENDENCE_SCAN_LIMIT);
     }
     options
 }
+
+/// How far back in a block the redundant-load pass looks for the value a
+/// load reads. A lowered body checks each index and reads a vector's length
+/// and buffer at every access, and a loop unrolled in full puts its passes
+/// in one long run of blocks, so the earlier read of the same header often
+/// lies more than LLVM's default of 100 instructions back. Past the limit
+/// the header is read and the index checked again at every access.
+const MEMORY_DEPENDENCE_SCAN_LIMIT: &str = "-memdep-block-scan-limit=1000";
 
 fn invoke_clang_pipeline(
     clang: &std::path::Path,

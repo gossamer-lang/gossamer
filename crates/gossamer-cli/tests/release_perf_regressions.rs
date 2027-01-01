@@ -762,6 +762,176 @@ println("{}", total)
     );
 }
 
+/// The post-RC MIR of `function` when `source` is built for release.
+fn release_mir_of(name: &str, source: &str, function: &str) -> String {
+    let (dir, source_path) = fixture(name, source);
+    let output = Command::new(env!("CARGO_BIN_EXE_gos"))
+        .env("GOS_DUMP_MIR_RC", "1")
+        .env("GOS_NO_CACHE", "1")
+        .arg("build")
+        .arg("--release")
+        .arg("--out-dir")
+        .arg(dir.join("out"))
+        .arg(&source_path)
+        .output()
+        .expect("build the fixture with the post-RC MIR dump");
+    assert!(
+        output.status.success(),
+        "fixture failed:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let dump = String::from_utf8_lossy(&output.stderr).into_owned();
+    let _ = fs::remove_dir_all(&dir);
+    let header = format!("=== MIR(post-rc) {function} ===");
+    let body = dump.split(&header).nth(1).unwrap_or_else(|| {
+        panic!("`{function}` was never lowered, so this test proved nothing:\n{dump}")
+    });
+    body.split("=== MIR(post-rc) ")
+        .next()
+        .unwrap_or(body)
+        .to_string()
+}
+
+/// `while let Some(x) = heap.pop()` writes the popped value straight into `x`,
+/// also when the loop pushes to the same heap.
+///
+/// A popped value is no longer part of the heap, so the loop needs no copy of
+/// it to stay valid across the push. With a copy, each pop allocates a box for
+/// the `Option` it returns.
+#[test]
+fn a_pop_in_a_loop_that_pushes_fills_its_binding_in_place() {
+    const SOURCE: &str = r#"
+#[derive(PartialOrd, Ord)]
+struct Entry { cost: i64, vertex: i64 }
+fn drain(start: i64) -> i64 {
+    let mut open: MinHeap<Entry> = MinHeap::new()
+    open.push(Entry { cost: 0, vertex: start })
+    let mut total = 0
+    while let Some(current) = open.pop() {
+        if total < 5 { open.push(Entry { cost: total, vertex: current.vertex + 1 }) }
+        total += 1
+    }
+    total
+}
+fn stack(start: i64) -> i64 {
+    let mut open: Vec<Entry> = #[]
+    open.push(Entry { cost: 0, vertex: start })
+    let mut total = 0
+    while let Some(current) = open.pop() {
+        if total < 5 { open.push(Entry { cost: total, vertex: current.vertex + 1 }) }
+        total += 1
+    }
+    total
+}
+fn main() { println("{}", drain(1) + stack(1)) }
+"#;
+    for function in ["drain", "stack"] {
+        let body = release_mir_of("pop_into_shape", SOURCE, function);
+        assert!(
+            body.contains("_into"),
+            "`{function}` pops an `Option` and copies the value out of it:\n{body}"
+        );
+    }
+}
+
+/// A `json::Value` read from a list that the function never changes is read in
+/// place.
+///
+/// A copy is only needed when the list may replace or remove the element
+/// while the value is in use. `points.len()` and the loop only read the list.
+#[test]
+fn a_json_value_read_from_an_unchanged_list_is_not_copied() {
+    const SOURCE: &str = r#"
+use std::encoding::json
+fn walk(text: String) -> f64 {
+    let doc = json::parse(text).unwrap()
+    let points = json::get(doc, "points").and_then(json::as_array).unwrap()
+    let count = points.len() as f64
+    let mut total = 0.0
+    for point in points {
+        total += json::get(point, "x").and_then(json::as_f64).unwrap()
+    }
+    total / count
+}
+fn main() { println("{}", walk("{\"points\":[{\"x\":1.5},{\"x\":2.5}]}")) }
+"#;
+    let body = release_mir_of("json_walk_shape", SOURCE, "walk");
+    assert!(
+        !body.contains("gos_rt_json_clone"),
+        "the walk copies each element it reads:\n{body}"
+    );
+}
+
+/// `Some(node)` built to be stored in a struct field stays the boxed value the
+/// field holds.
+///
+/// A flat `(tag, node)` tuple there would be copied into a box anyway, after
+/// counting the node's fields for the tuple, once per node of a tree. The
+/// post-RC MIR shows which form the body uses, the same way on every machine.
+#[test]
+fn an_option_built_for_a_field_is_not_copied_through_a_tuple() {
+    const SOURCE: &str = r#"
+struct TreeNode {
+    item: i64
+    left: Option<TreeNode>
+    right: Option<TreeNode>
+
+    fn build(item: i64, depth: i64) -> TreeNode {
+        if depth > 0 {
+            TreeNode {
+                item
+                left: Some(TreeNode::build(item - depth, depth - 1))
+                right: Some(TreeNode::build(item + depth, depth - 1))
+            }
+        } else {
+            TreeNode { item, left: None, right: None }
+        }
+    }
+
+    fn sum(&self) -> i64 {
+        let mut total = self.item
+        if let Some(left) = self.left { total += left.sum() }
+        if let Some(right) = self.right { total += right.sum() }
+        total
+    }
+}
+fn main() { println("{}", TreeNode::build(0, 8).sum()) }
+"#;
+    let (dir, source_path) = fixture("option_for_a_field_shape", SOURCE);
+    let output = Command::new(env!("CARGO_BIN_EXE_gos"))
+        .env("GOS_DUMP_MIR_RC", "1")
+        .env("GOS_NO_CACHE", "1")
+        .arg("build")
+        .arg("--release")
+        .arg("--out-dir")
+        .arg(dir.join("out"))
+        .arg(&source_path)
+        .output()
+        .expect("build the tree fixture with the post-RC MIR dump");
+    assert!(
+        output.status.success(),
+        "fixture failed:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let dump = String::from_utf8_lossy(&output.stderr).into_owned();
+    let _ = fs::remove_dir_all(&dir);
+    let header = "=== MIR(post-rc) TreeNode::build ===";
+    let body = dump.split(header).nth(1).unwrap_or_else(|| {
+        panic!("the builder was never lowered, so this test proved nothing:\n{dump}")
+    });
+    let body = body.split("=== MIR(post-rc) ").next().unwrap_or(body);
+    assert!(
+        !body.contains("(i64, TreeNode)"),
+        "the builder holds `Some(node)` as a tuple before boxing it for the field:\n{body}"
+    );
+    // One count per field the struct literal keeps, and none for a copy.
+    let counted = body.matches("gos_rt_aggr_retain_children").count();
+    assert!(
+        counted <= 5,
+        "the builder counts a node's fields {counted} times, more than the fields it keeps:\n{body}"
+    );
+}
+
 /// A `mut` by-value aggregate parameter is copied once per call, not twice.
 /// The callee's own frame swaps its value-container fields for copies of its
 /// own on entry, which is the independent storage a caller-side copy would be

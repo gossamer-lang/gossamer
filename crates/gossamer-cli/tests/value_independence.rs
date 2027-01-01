@@ -3992,3 +3992,19 @@ fn a_result_is_a_key_on_every_tier_and_leaks_nothing() {
         include_str!("../../../feature-testing-examples/results_as_keys.gos"),
     );
 }
+
+#[test]
+fn a_row_replaced_in_a_loop_is_freed_beside_a_value_with_drop() {
+    same_on_every_tier(
+        "loops_over_fields_and_results",
+        include_str!("../../../feature-testing-examples/loops_over_fields_and_results.gos"),
+    );
+}
+
+#[test]
+fn ranges_compared_in_place_leak_nothing() {
+    same_on_every_tier(
+        "range_equality_in_place",
+        include_str!("../../../feature-testing-examples/range_equality_in_place.gos"),
+    );
+}

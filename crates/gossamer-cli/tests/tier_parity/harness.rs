@@ -1012,6 +1012,11 @@ const SPECS: &[Spec] = &[
     // A struct that holds its own type in a list compares and orders by
     // value.
     spec("feature-testing-examples/recursive_struct_equality.gos"),
+    // `?` on an `Option` in a function whose own `Option` holds a larger
+    // struct.
+    spec("feature-testing-examples/try_none_in_a_wider_option.gos"),
+    // Two ranges of lists compared with `==`, which reads both in place.
+    spec("feature-testing-examples/range_equality_in_place.gos"),
     // A list, map, tuple, struct, or enum whose elements hold a map or a set
     // compares by its contents.
     spec("feature-testing-examples/container_equality.gos"),

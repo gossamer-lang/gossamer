@@ -113,6 +113,7 @@ impl<'a> Builder<'a> {
             local_binary_heap_min_i64: std::collections::HashSet::new(),
             local_aggr_iter: std::collections::HashSet::new(),
             fresh_results: std::collections::HashSet::new(),
+            carrier_reads: super::stmt::CarrierReads::default(),
             local_define_layout: HashMap::new(),
             param_locals: std::collections::HashSet::new(),
             immutable_let_locals: std::collections::HashSet::new(),

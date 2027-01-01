@@ -1486,6 +1486,7 @@ fn keeps_container_elements(name: &str) -> bool {
         "gos_rt_vec_first",
         "gos_rt_deque_peek",
         "gos_rt_vec_len",
+        "gos_rt_len",
         "gos_rt_vec_is_empty",
         "gos_rt_vec_push",
         "gos_rt_vec_unshare",

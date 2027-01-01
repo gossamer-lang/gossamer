@@ -1,0 +1,38 @@
+// A tree whose nodes hold their children as `Option<Node>` fields: building
+// one stores each `Some(child)` straight into its field.
+struct Node {
+    item: i64
+    left: Option<Node>
+    right: Option<Node>
+
+    fn build(item: i64, depth: i64) -> Node {
+        if depth > 0 {
+            let half = 1 << (depth - 1)
+            Node {
+                item
+                left: Some(Node::build(item - half, depth - 1))
+                right: Some(Node::build(item + half, depth - 1))
+            }
+        } else {
+            Node { item, left: None, right: None }
+        }
+    }
+
+    fn sum(&self) -> i64 {
+        let mut total = self.item + 1
+        if let Some(left) = self.left { total += left.sum() }
+        if let Some(right) = self.right { total += right.sum() }
+        total
+    }
+}
+
+fn main() {
+    let mut total = 0
+    for _ in 0..12 {
+        arena {
+            total += Node::build(0, 18).sum()
+        }
+    }
+    for _ in 0..3 { total += Node::build(0, 17).sum() }
+    println(total)
+}

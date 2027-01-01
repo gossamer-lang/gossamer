@@ -464,7 +464,21 @@ impl Lowerer<'_> {
             .ok_or(BuildError::InternalLoweringBug(
                 "a call in a body with landing pads is not in a shape a catching call reads",
             ))?;
-        self.out = connected.text;
+        // The locals MIR adds for its own bookkeeping are constants at every
+        // call, so they stay values.
+        let bookkeeping: HashSet<String> = self
+            .body
+            .locals
+            .iter()
+            .enumerate()
+            .filter(|(_, decl)| {
+                decl.debug_name
+                    .as_ref()
+                    .is_some_and(|ident| ident.name.starts_with("__gos_unwind"))
+            })
+            .map(|(index, _)| format!("%l{index}"))
+            .collect();
+        self.out = give_pad_reads_home_slots(&connected.text, plan, &bookkeeping);
         if connected.catching {
             for helper in ["gos_rt_unwind_try_call", "gos_rt_unwind_try_call_in_pad"] {
                 declare_rt(&mut self.runtime_refs, helper);
@@ -1088,6 +1102,166 @@ fn connect_calls(text: &str, plan: &UnwindPlan, sites: Option<&SitePads>) -> Opt
     })
 }
 
+/// Whether `label` starts code only a pad runs: a landing pad, a copy of a
+/// release made for one call's pad, or a block MIR lowered as pad code.
+/// `None` for a label inside a block, which runs where that block does.
+fn label_is_pad_code(label: &str, plan: &UnwindPlan) -> Option<bool> {
+    if label.starts_with("gos.pad") {
+        return Some(true);
+    }
+    if label
+        .rsplit_once(".n")
+        .is_some_and(|(_, id)| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return Some(true);
+    }
+    label
+        .strip_prefix("bb")
+        .and_then(|n| n.parse::<u32>().ok())
+        .map(|id| plan.pad_code.contains(&id))
+}
+
+/// How one line uses the alloca `name`: the type it loads or stores there, or
+/// `None` when the line does anything else with it, such as passing its
+/// address on.
+fn direct_access<'a>(line: &'a str, name: &str) -> Option<&'a str> {
+    let trimmed = line.trim_start();
+    let pointer = format!(", ptr {name}");
+    let after = |rest: &'a str| {
+        let tail = rest.split_once(&pointer)?.1;
+        (tail.is_empty() || tail.starts_with(',')).then_some(())
+    };
+    if let Some(rest) = trimmed.strip_prefix("store ") {
+        after(rest)?;
+        let stored = rest.split_once(&pointer)?.0;
+        // The address stored as a value is not an access to the slot.
+        return (!local_names(stored)
+            .iter()
+            .any(|(start, end)| stored[*start - 1..*end] == *name))
+        .then_some(stored);
+    }
+    let (_, rest) = trimmed.split_once(" = load ")?;
+    after(rest)?;
+    let ty = rest.split_once(&pointer)?.0;
+    Some(ty.strip_prefix("volatile ").unwrap_or(ty))
+}
+
+/// `text` with a second stack slot for each local the pads read, which the
+/// pads read instead.
+///
+/// A pad releases whatever the body had when a call panicked. Read straight
+/// from the body's locals, each of those values stays live at every call that
+/// can panic, and in a loop the values the loop works on lose their registers
+/// to them. So the body also stores each such local into a slot of its own
+/// when it writes it, and the pads load from that slot with `volatile`, which
+/// keeps the slot in memory and the body's local a value.
+///
+/// Only a local the body reads and writes directly gets a slot. One whose
+/// address is taken is in memory already, and may be written through that
+/// address. `kept` names locals left alone.
+fn give_pad_reads_home_slots(text: &str, plan: &UnwindPlan, kept: &HashSet<String>) -> String {
+    let mut types: HashMap<&str, &str> = HashMap::new();
+    for line in text.lines() {
+        if let Some((name, rest)) = line.trim_start().split_once(" = alloca ")
+            && name.starts_with("%l")
+            && name[2..].bytes().all(|b| b.is_ascii_digit())
+            && !kept.contains(name)
+        {
+            types.insert(name, rest.split(',').next().unwrap_or(rest).trim());
+        }
+    }
+    // The candidates a pad loads, less any the function uses some other way.
+    let mut read: HashSet<&str> = HashSet::new();
+    let mut other_use: HashSet<&str> = HashSet::new();
+    let mut in_pad = false;
+    for line in text.lines() {
+        if !line.starts_with(' ') {
+            if let Some(found) = line
+                .strip_suffix(':')
+                .and_then(|label| label_is_pad_code(label, plan))
+            {
+                in_pad = found;
+            }
+            continue;
+        }
+        if line.contains(" = alloca ") {
+            continue;
+        }
+        for (start, end) in local_names(line) {
+            let Some((name, _)) = types.get_key_value(&line[start - 1..end]) else {
+                continue;
+            };
+            match direct_access(line, name) {
+                Some(_) if in_pad && line.contains(" = load ") => {
+                    read.insert(name);
+                }
+                Some(_) => {}
+                None => {
+                    other_use.insert(name);
+                }
+            }
+        }
+    }
+    read.retain(|name| !other_use.contains(name));
+    if read.is_empty() {
+        return text.to_string();
+    }
+    let home = |name: &str| format!("{name}.home");
+    let mut out = String::with_capacity(text.len() + text.len() / 8);
+    in_pad = false;
+    for line in text.lines() {
+        if !line.starts_with(' ') {
+            if let Some(found) = line
+                .strip_suffix(':')
+                .and_then(|label| label_is_pad_code(label, plan))
+            {
+                in_pad = found;
+            }
+            out.push_str(line);
+            out.push('\n');
+            continue;
+        }
+        if let Some((name, _)) = line.trim_start().split_once(" = alloca ")
+            && let Some((name, ty)) = types.get_key_value(name)
+            && read.contains(name)
+        {
+            out.push_str(line);
+            let _ = write!(out, "\n  {} = alloca {ty}", home(name));
+            out.push('\n');
+            continue;
+        }
+        let accessed = local_names(line)
+            .into_iter()
+            .map(|(start, end)| &line[start - 1..end])
+            .find(|name| read.contains(name) && direct_access(line, name).is_some());
+        let Some(name) = accessed else {
+            out.push_str(line);
+            out.push('\n');
+            continue;
+        };
+        let pointer = format!(", ptr {name}");
+        let homed = line.replacen(&pointer, &format!(", ptr {}", home(name)), 1);
+        let is_load = line.contains(" = load ");
+        if in_pad {
+            // A pad reads and writes the slot alone: nothing returns from a
+            // pad to the body's code.
+            if is_load && !line.contains(" = load volatile ") {
+                out.push_str(&homed.replacen(" = load ", " = load volatile ", 1));
+            } else {
+                out.push_str(&homed);
+            }
+        } else {
+            out.push_str(line);
+            if !is_load {
+                out.push('\n');
+                out.push_str(&homed);
+            }
+        }
+        out.push('\n');
+    }
+    out
+}
+
 /// The alloca a non-volatile `%x = load T, ptr %a` line reads, when `%a` is
 /// one of `allocas`.
 fn alloca_load<'a>(line: &'a str, allocas: &HashSet<&str>) -> Option<&'a str> {
@@ -1451,6 +1625,74 @@ mod tests {
         let (text, plan) = shared_pad_body();
         let kept = keep_shared_pad_reads_in_memory(text.clone(), &plan, 4);
         assert_eq!(kept, text);
+    }
+
+    /// A body that stores into `%l1`, hands the address of `%l2` to a call,
+    /// and unwinds to a pad (block 1) that reads both and clears `%l1`.
+    fn home_slot_body() -> (String, UnwindPlan) {
+        let (_, plan) = shared_pad_body();
+        let text =
+            "entry:\n  %l1 = alloca ptr\n  %l2 = alloca ptr\n  %l3 = alloca i64\n  br label %bb0\n\
+            bb0:\n  store ptr %p, ptr %l1\n  store i64 4, ptr %l3\n  %a = load ptr, ptr %l1\n  \
+            call void @fill(ptr %l2)\n  invoke void @f(ptr %a) to label %inv.0 unwind label %bb1\n\
+            inv.0:\n  ret void\n\
+            bb1:\n  %x = load ptr, ptr %l1\n  %y = load ptr, ptr %l2\n  %m = load i64, ptr %l3\n  \
+            store ptr null, ptr %l1\n  call void @release(ptr %x)\n  resume { ptr, i32 } undef\n"
+                .to_string();
+        (text, plan)
+    }
+
+    #[test]
+    fn a_pad_reads_a_local_from_its_home_slot() {
+        let (text, plan) = home_slot_body();
+        let homed = give_pad_reads_home_slots(&text, &plan, &HashSet::new());
+        assert!(homed.contains("  %l1.home = alloca ptr"), "{homed}");
+        assert!(
+            homed.contains("  store ptr %p, ptr %l1\n  store ptr %p, ptr %l1.home\n"),
+            "the body writes both: {homed}"
+        );
+        assert!(
+            homed.contains("  %a = load ptr, ptr %l1\n"),
+            "the body reads its own local: {homed}"
+        );
+        assert!(
+            homed.contains("%x = load volatile ptr, ptr %l1.home"),
+            "{homed}"
+        );
+        assert!(
+            homed.contains("  store ptr null, ptr %l1.home\n")
+                && !homed.contains("  store ptr null, ptr %l1\n"),
+            "a pad writes the slot it reads: {homed}"
+        );
+    }
+
+    #[test]
+    fn a_local_whose_address_is_passed_on_keeps_its_one_slot() {
+        let (text, plan) = home_slot_body();
+        let homed = give_pad_reads_home_slots(&text, &plan, &HashSet::new());
+        assert!(!homed.contains("%l2.home"), "{homed}");
+        assert!(homed.contains("%y = load ptr, ptr %l2"), "{homed}");
+    }
+
+    #[test]
+    fn a_kept_local_has_no_home_slot() {
+        let (text, plan) = home_slot_body();
+        let kept = HashSet::from(["%l3".to_string()]);
+        let homed = give_pad_reads_home_slots(&text, &plan, &kept);
+        assert!(!homed.contains("%l3.home"), "{homed}");
+        assert!(homed.contains("%l1.home"), "{homed}");
+    }
+
+    #[test]
+    fn a_body_whose_pads_read_no_local_is_unchanged() {
+        let (_, plan) = shared_pad_body();
+        let text = "entry:\n  %l1 = alloca ptr\n  br label %bb0\n\
+            bb0:\n  invoke void @f() to label %inv.0 unwind label %bb1\ninv.0:\n  ret void\n\
+            bb1:\n  resume { ptr, i32 } undef\n";
+        assert_eq!(
+            give_pad_reads_home_slots(text, &plan, &HashSet::new()),
+            text
+        );
     }
 
     /// A body whose one call (block 0) has the release in block 4 pending, a

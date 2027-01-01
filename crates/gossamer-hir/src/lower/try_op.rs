@@ -146,10 +146,12 @@ impl Lowerer<'_> {
                         fields: Vec::new(),
                     },
                 };
+                // `return None` is a value of the enclosing function's result
+                // type, whose payload may be laid out unlike the one `?` reads.
                 let none_value = HirExpr {
                     id: self.fresh(),
                     span,
-                    ty: value_ty,
+                    ty: self.current_fn_ret_ty.unwrap_or(value_ty),
                     kind: HirExprKind::Path {
                         segments: vec![Ident::new("None")],
                         def: None,

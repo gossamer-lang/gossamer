@@ -371,6 +371,9 @@ pub(super) fn stores_owned_vec_value(name: &str) -> bool {
         || name.starts_with("gos_rt_set_insert")
         || name.starts_with("gos_rt_ovec_insert")
         || name.starts_with("gos_rt_vec_insert")
+        // `grid[i] = row`: the slot is given a reference to `row`, and the
+        // one it had before is released.
+        || name.starts_with("gos_rt_vec_set_i64")
         || matches!(
             name,
             "gos_rt_mutex_cell_box_new"

@@ -3306,31 +3306,97 @@ fn replace(rows: &mut [Vec<i64>]) { for row in rows { *row = #[7] } }
         .iter()
         .find(|body| body.name == "replace")
         .expect("replace");
-    let stores_a_share = body.blocks.iter().any(|block| {
-        let Terminator::Call {
-            callee: Operand::Const(ConstValue::Str(name)),
-            args,
-            ..
-        } = &block.terminator
-        else {
-            return false;
-        };
-        let [Operand::Copy(rows), _, Operand::Copy(stored)] = args.as_slice() else {
-            return false;
-        };
-        name == "gos_rt_vec_set_i64"
-            && rows.local == Local(1)
-            && block.stmts.iter().any(|stmt| {
+    let counts = |name: &str, local: Local| {
+        body.blocks
+            .iter()
+            .flat_map(|block| &block.stmts)
+            .filter(|stmt| {
                 matches!(&stmt.kind, StatementKind::Assign {
-                    rvalue: Rvalue::CallIntrinsic { name: "gos_rt_vec_retain", args },
+                    rvalue: Rvalue::CallIntrinsic { name: called, args },
                     ..
-                } if matches!(args.first(), Some(Operand::Copy(kept)) if kept == stored))
+                } if *called == name
+                    && matches!(args.first(), Some(Operand::Copy(place)) if place.local == local))
             })
-    });
+            .count()
+    };
+    let stored: Vec<Local> = body
+        .blocks
+        .iter()
+        .filter_map(|block| match &block.terminator {
+            Terminator::Call {
+                callee: Operand::Const(ConstValue::Str(name)),
+                args,
+                ..
+            } if name == "gos_rt_vec_set_i64" => match args.as_slice() {
+                [Operand::Copy(rows), _, Operand::Copy(stored)] if rows.local == Local(1) => {
+                    Some(stored.local)
+                }
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect();
+    assert_eq!(stored.len(), 1, "one store into the element");
+    // The slot releases what it had and keeps the new list. The new list's
+    // reference is the one the frame made it with, or one added for the slot
+    // while the frame still frees its own.
+    let retains = counts("gos_rt_vec_retain", stored[0]);
+    let frees = counts("gos_rt_vec_free", stored[0]);
     assert!(
-        stores_a_share,
-        "the element's store gives back what it displaces, so the new list needs a share first"
+        (retains == 0 && frees == 0) || (retains == 1 && frees >= 1),
+        "the slot needs one reference to the new list: {retains} added, {frees} freed"
     );
+}
+
+/// `?` on an `Option` returns `None` of the function's own result type. The
+/// payload of that type may be larger than the one `?` read, and the caller
+/// reads the whole of it.
+#[test]
+fn a_none_returned_by_the_try_operator_has_the_function_result_type() {
+    let source = r#"
+struct Small { a: u8, b: u8 }
+struct Mid { name: String, small: Option<Small>, tags: Vec<String> }
+struct Wide { title: Option<String>, parts: Option<Vec<String>>, first: Option<Small>, last: Option<Mid> }
+fn mid(n: i64) -> Option<Mid> {
+    if n % 3 == 0 { return None }
+    Some(Mid { name: "mid", small: Some(Small { a: 1, b: 2 }), tags: #[] })
+}
+fn wide(n: i64) -> Option<Wide> {
+    let m = mid(n)?
+    let small = m.small?
+    Some(Wide { title: Some(m.name), parts: Some(m.tags), first: Some(small), last: None })
+}
+"#;
+    let (bodies, _) = build(source);
+    let body = bodies
+        .iter()
+        .find(|body| body.name == "wide")
+        .expect("wide");
+    let result = body.locals[0].ty;
+    let returned: Vec<Local> = body
+        .blocks
+        .iter()
+        .flat_map(|block| &block.stmts)
+        .filter_map(|stmt| match &stmt.kind {
+            StatementKind::Assign {
+                place,
+                rvalue: Rvalue::Use(Operand::Copy(from)),
+            } if place.local == Local(0)
+                && place.projection.is_empty()
+                && from.projection.is_empty() =>
+            {
+                Some(from.local)
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(returned.len() >= 3, "two early returns and the value: {returned:?}");
+    for local in returned {
+        assert_eq!(
+            body.locals[local.0 as usize].ty, result,
+            "{local:?} is returned, so it has the result's type"
+        );
+    }
 }
 
 /// The arguments `body` copies before a call, by the copy's name.

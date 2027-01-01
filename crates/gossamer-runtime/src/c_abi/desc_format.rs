@@ -1285,50 +1285,118 @@ pub unsafe extern "C" fn gos_rt_vec_eq(a: *const GosVec, b: *const GosVec, elem_
         if la != unsafe { (*b).len } {
             return false;
         }
-        // SAFETY: both handles are non-null and live for the call (checked above).
-        let (va, vb) = unsafe { (&*a, &*b) };
-        // A word compare is bit equality, so two buffers packed the same way
-        // compare as one block of memory.
-        if !matches!(elem_tag, 2 | 5)
-            && va.elem_bytes == vb.elem_bytes
-            && va.elem_kind == vb.elem_kind
-            && va.elem_bytes <= 8
-            && !crate::c_abi::vec::vec_elem_is_inline_aggregate(va)
-        {
-            if la == 0 {
-                return true;
-            }
-            let bytes = la as usize * va.elem_bytes as usize;
-            // SAFETY: each buffer holds `la` elements of `elem_bytes` bytes.
-            return unsafe {
-                std::slice::from_raw_parts(va.ptr.as_ptr(), bytes)
-                    == std::slice::from_raw_parts(vb.ptr.as_ptr(), bytes)
-            };
-        }
-        for i in 0..la {
-            // SAFETY: `i` is below both vecs' length, and `a` is non-null and live (checked
-            // above; C-ABI contract).
-            let wa = unsafe { gos_rt_vec_get_i64(a, i) };
-            // SAFETY: `i` is below both vecs' length, and `b` is non-null and live (checked
-            // above; C-ABI contract).
-            let wb = unsafe { gos_rt_vec_get_i64(b, i) };
-            let eq = match elem_tag {
-                2 => f64::from_bits(wa as u64) == f64::from_bits(wb as u64),
-                5 => {
-                    let sa: *const c_char = std::ptr::with_exposed_provenance(wa as usize);
-                    let sb: *const c_char = std::ptr::with_exposed_provenance(wb as usize);
-                    // SAFETY: elements of tag 5 are null or live string bodies, which the
-                    // comparison accepts.
-                    unsafe { gos_rt_str_eq(sa, sb) }
-                }
-                _ => wa == wb,
-            };
-            if !eq {
-                return false;
-            }
-        }
-        true
+        // SAFETY: both handles are non-null and live for the call (checked
+        // above), and each holds `la` elements.
+        unsafe { vec_runs_equal(a, 0, b, 0, la, elem_tag) }
     })
+}
+
+/// `a[a_lo..a_hi] == b[b_lo..b_hi]` without copying either range: what
+/// [`gos_rt_vec_eq`] answers for the two slices `gos_rt_vec_slice` would
+/// make. Each range is clamped to its vector as a slice's is, and a null
+/// vector is an empty one.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gos_rt_vec_range_eq(
+    a: *const GosVec,
+    a_lo: i64,
+    a_hi: i64,
+    b: *const GosVec,
+    b_lo: i64,
+    b_hi: i64,
+    elem_tag: u8,
+) -> bool {
+    ffi_entry!({
+        // SAFETY: each handle is null or a live vector from compiled code.
+        let (a_at, a_count) = unsafe { clamped_run(a, a_lo, a_hi) };
+        // SAFETY: as above.
+        let (b_at, b_count) = unsafe { clamped_run(b, b_lo, b_hi) };
+        if a_count != b_count {
+            return false;
+        }
+        if a_count == 0 {
+            return true;
+        }
+        // SAFETY: a run that is not empty lies inside a live, non-null vector.
+        unsafe { vec_runs_equal(a, a_at, b, b_at, a_count, elem_tag) }
+    })
+}
+
+/// Where `[lo, hi)` starts within `v` and how many elements it holds,
+/// clamped as `gos_rt_vec_slice` clamps a slice's bounds.
+///
+/// # Safety
+///
+/// `v` is null or a live vector.
+unsafe fn clamped_run(v: *const GosVec, lo: i64, hi: i64) -> (i64, i64) {
+    if v.is_null() {
+        return (0, 0);
+    }
+    // SAFETY: `v` is non-null (checked above) and live (the caller's contract).
+    let len = unsafe { (*v).len };
+    let lo = lo.max(0).min(len);
+    let hi = hi.max(lo).min(len);
+    (lo, hi - lo)
+}
+
+/// Whether the `count` elements of `a` from `a_at` equal those of `b` from
+/// `b_at`, each compared as `elem_tag` says.
+///
+/// # Safety
+///
+/// Both vectors are non-null and live, and each holds its run.
+unsafe fn vec_runs_equal(
+    a: *const GosVec,
+    a_at: i64,
+    b: *const GosVec,
+    b_at: i64,
+    count: i64,
+    elem_tag: u8,
+) -> bool {
+    // SAFETY: both handles are non-null and live (the caller's contract).
+    let (va, vb) = unsafe { (&*a, &*b) };
+    // A word compare is bit equality, so two buffers packed the same way
+    // compare as one block of memory.
+    if !matches!(elem_tag, 2 | 5)
+        && va.elem_bytes == vb.elem_bytes
+        && va.elem_kind == vb.elem_kind
+        && va.elem_bytes <= 8
+        && !crate::c_abi::vec::vec_elem_is_inline_aggregate(va)
+    {
+        if count == 0 {
+            return true;
+        }
+        let width = va.elem_bytes as usize;
+        let bytes = count as usize * width;
+        // SAFETY: each buffer holds its run of `count` elements of `width`
+        // bytes from the run's first element (the caller's contract).
+        return unsafe {
+            std::slice::from_raw_parts(va.ptr.as_ptr().add(a_at as usize * width), bytes)
+                == std::slice::from_raw_parts(vb.ptr.as_ptr().add(b_at as usize * width), bytes)
+        };
+    }
+    for i in 0..count {
+        // SAFETY: `a_at + i` is inside `a`'s run, and `a` is non-null and live
+        // (the caller's contract).
+        let wa = unsafe { gos_rt_vec_get_i64(a, a_at + i) };
+        // SAFETY: `b_at + i` is inside `b`'s run, and `b` is non-null and live
+        // (the caller's contract).
+        let wb = unsafe { gos_rt_vec_get_i64(b, b_at + i) };
+        let eq = match elem_tag {
+            2 => f64::from_bits(wa as u64) == f64::from_bits(wb as u64),
+            5 => {
+                let sa: *const c_char = std::ptr::with_exposed_provenance(wa as usize);
+                let sb: *const c_char = std::ptr::with_exposed_provenance(wb as usize);
+                // SAFETY: elements of tag 5 are null or live string bodies, which the
+                // comparison accepts.
+                unsafe { gos_rt_str_eq(sa, sb) }
+            }
+            _ => wa == wb,
+        };
+        if !eq {
+            return false;
+        }
+    }
+    true
 }
 
 /// Structural equality of two heap (recursive / `Box`) enum nodes, driven by

@@ -1,0 +1,34 @@
+// A parsed document walked through its list of objects: each element is read
+// in place, since the list is not changed during the walk.
+use std::encoding::json
+
+fn document(n: i64) -> String {
+    let mut text = String::with_capacity(n * 40)
+    text += "{\"points\":["
+    for i in 0..n {
+        if i > 0 { text += "," }
+        text += f"{{\"x\":{i}.5,\"y\":{i * 2}.25,\"z\":{i % 7}.0}}"
+    }
+    text += "]}"
+    text
+}
+
+fn walk(text: String) -> f64 {
+    let doc = json::parse(text).unwrap()
+    let points = json::get(doc, "points").and_then(json::as_array).unwrap()
+    let count = points.len() as f64
+    let mut total = 0.0
+    for point in points {
+        total += json::get(point, "x").and_then(json::as_f64).unwrap()
+        total += json::get(point, "y").and_then(json::as_f64).unwrap()
+        total += json::get(point, "z").and_then(json::as_f64).unwrap()
+    }
+    total / count
+}
+
+fn main() {
+    let text = document(60000)
+    let mut total = 0.0
+    for _ in 0..12 { total += walk(text) }
+    println(f"{total:.3}")
+}

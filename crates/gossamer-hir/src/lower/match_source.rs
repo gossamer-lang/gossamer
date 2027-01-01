@@ -18,6 +18,20 @@ use super::for_loop::{ClosureUse, written_place};
 /// The binding a `match` reads when an arm writes the matched place.
 const MATCH_SOURCE: &str = "__match_source";
 
+/// Methods that take a value out of their receiver.
+const TAKES_OUT: [&str; 10] = [
+    "pop",
+    "pop_back",
+    "pop_front",
+    "pop_first",
+    "pop_last",
+    "remove",
+    "swap_remove",
+    "take",
+    "recv",
+    "try_recv",
+];
+
 /// One step from a local binding down to a place.
 #[derive(PartialEq, Eq)]
 enum Step<'a> {
@@ -206,8 +220,12 @@ impl Lowerer<'_> {
             return false;
         }
         let mut place = scrutinee;
-        // `xs.first()` returns an element of `xs`.
-        while let AstExprKind::MethodCall { receiver, .. } = &place.kind {
+        // `xs.first()` returns an element of `xs`. `xs.pop()` takes one out, so
+        // what it returns is not part of `xs`.
+        while let AstExprKind::MethodCall { receiver, name, .. } = &place.kind {
+            if TAKES_OUT.contains(&name.name.as_str()) {
+                return false;
+            }
             place = receiver;
         }
         let Some((root, steps)) = place_path(self.resolutions, place) else {

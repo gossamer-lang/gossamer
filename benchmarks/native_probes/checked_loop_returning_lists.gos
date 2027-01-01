@@ -1,0 +1,72 @@
+// A loop of checked arithmetic in a function that returns the lists it
+// built: the lists are freed if the loop panics, and the loop keeps its
+// values in registers.
+struct Bits {
+    buffer: u8 = 0
+    filled: i64 = 0
+    bytes: Vec<u8> = #[]
+
+    fn write(&mut self, bit: i64) {
+        self.buffer = (self.buffer << 1) | (bit as% u8 & 1)
+        self.filled += 1
+        if self.filled == 8 {
+            self.bytes.push(self.buffer)
+            self.buffer = 0
+            self.filled = 0
+        }
+    }
+}
+
+struct Encoded { data: Vec<u8>, counts: Vec<i64> }
+
+fn encode(data: [u8]) -> Encoded {
+    let mut counts: Vec<i64> = #[0; 256]
+    for byte in data { counts[byte as i64] += 1 }
+    let mut low: i64 = 0
+    let mut high: i64 = 0xFFFFFFFF
+    let mut pending = 0
+    let mut out = Bits {}
+    for byte in data {
+        let range = high - low + 1
+        let weight = counts[byte as i64] + 1
+        high = low + range * weight / (data.len() + 256) - 1
+        low = low + range * (weight - 1) / (data.len() + 256)
+        loop {
+            if high < 0x80000000 {
+                out.write(0)
+                for _ in 0..pending { out.write(1) }
+                pending = 0
+            } else if low >= 0x80000000 {
+                out.write(1)
+                for _ in 0..pending { out.write(0) }
+                pending = 0
+                low -= 0x80000000
+                high -= 0x80000000
+            } else if low >= 0x40000000 && high < 0xC0000000 {
+                pending += 1
+                low -= 0x40000000
+                high -= 0x40000000
+            } else {
+                break
+            }
+            low <<= 1
+            high = ((high << 1) | 1) & 0xFFFFFFFF
+        }
+    }
+    Encoded { data: out.bytes, counts }
+}
+
+fn main() {
+    let mut data: Vec<u8> = #[]
+    let mut seed: i64 = 12345
+    for _ in 0..600000 {
+        seed = (seed * 1103515245 + 12345) % 2147483648
+        data.push(((seed / 65536) % 40 + 60) as% u8)
+    }
+    let mut total = 0
+    for _ in 0..10 {
+        let encoded = encode(data)
+        total += encoded.data.len() + encoded.counts[70]
+    }
+    println(total)
+}

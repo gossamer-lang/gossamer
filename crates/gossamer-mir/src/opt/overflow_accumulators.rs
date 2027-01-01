@@ -38,9 +38,10 @@ fn accumulation_facts(
         let Some(trips) = trip_bound(analysis, entry, header, region, &dominators) else {
             continue;
         };
-        for slot in 0..analysis.ranges.len() {
+        for sole in sole_writes(analysis, region) {
+            let slot = sole.slot;
             if let Some(bound) =
-                accumulation_bound(analysis, entry, &regions, header, region, slot, trips)
+                accumulation_bound(analysis, entry, &regions, header, region, &sole, trips)
             {
                 facts.push(HeaderFact {
                     header,
@@ -51,6 +52,48 @@ fn accumulation_facts(
         }
     }
     facts
+}
+
+/// A tracked local a loop writes exactly once, whole, by a statement.
+#[derive(Clone, Copy)]
+struct SoleWrite {
+    slot: usize,
+    acc: Local,
+    /// The write's block and its index there.
+    block: usize,
+    at: usize,
+}
+
+/// The [`SoleWrite`]s of `region`, in slot order.
+fn sole_writes(analysis: &RangeAnalysis<'_>, region: &BTreeSet<usize>) -> Vec<SoleWrite> {
+    let body = analysis.body;
+    // `None` once a local is written twice, in part, or by a call.
+    let mut writes: HashMap<Local, Option<(usize, usize)>> = HashMap::new();
+    for &b in region {
+        for (i, stmt) in body.blocks[b].stmts.iter().enumerate() {
+            if let StatementKind::Assign { place, .. } = &stmt.kind {
+                let sole = place.projection.is_empty() && !writes.contains_key(&place.local);
+                writes.insert(place.local, sole.then_some((b, i)));
+            }
+        }
+        if let Terminator::Call { destination, .. } = &body.blocks[b].terminator {
+            writes.insert(destination.local, None);
+        }
+    }
+    let mut sole: Vec<SoleWrite> = writes
+        .into_iter()
+        .filter_map(|(acc, write)| {
+            let (block, at) = write?;
+            Some(SoleWrite {
+                slot: *analysis.slot.get(&acc)?,
+                acc,
+                block,
+                at,
+            })
+        })
+        .collect();
+    sole.sort_unstable_by_key(|write| write.slot);
+    sole
 }
 
 /// The state on the edge from `block` to `target`, from `block`'s entry.
@@ -298,34 +341,15 @@ fn accumulation_bound(
     regions: &BTreeMap<usize, BTreeSet<usize>>,
     header: usize,
     region: &BTreeSet<usize>,
-    slot: usize,
+    sole: &SoleWrite,
     trips: i128,
 ) -> Option<Interval> {
-    let body = analysis.body;
-    let acc = *analysis
-        .slot
-        .iter()
-        .find(|&(_, &s)| s == slot)
-        .map(|(local, _)| local)?;
-    let mut write: Option<(usize, usize)> = None;
-    for &b in region {
-        for (i, stmt) in body.blocks[b].stmts.iter().enumerate() {
-            if let StatementKind::Assign { place, .. } = &stmt.kind
-                && place.local == acc
-            {
-                if write.is_some() || !place.projection.is_empty() {
-                    return None;
-                }
-                write = Some((b, i));
-            }
-        }
-        if let Terminator::Call { destination, .. } = &body.blocks[b].terminator
-            && destination.local == acc
-        {
-            return None;
-        }
-    }
-    let (block, at) = write?;
+    let SoleWrite {
+        slot,
+        acc,
+        block,
+        at,
+    } = *sole;
     // An inner loop would run the write more than once per pass.
     let in_inner_loop = regions
         .iter()

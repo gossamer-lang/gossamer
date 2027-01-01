@@ -1538,6 +1538,11 @@ impl<'a> Builder<'a> {
             self.set_current(join_block);
             return Some(result);
         }
+        if matches!(op, HirBinaryOp::Eq | HirBinaryOp::Ne)
+            && let Some(elem_tag) = self.range_eq_tag(lhs, rhs)
+        {
+            return self.lower_range_eq(op, lhs, rhs, elem_tag, span);
+        }
         // Fold a left-nested String `+` chain (`a + b + c + ...`) into one
         // n-ary `__concat` so the whole chain allocates a single result buffer
         // instead of one intermediate String per operator. This reuses the
@@ -4317,6 +4322,97 @@ impl<'a> Builder<'a> {
             span,
         );
         dest
+    }
+
+    /// The element tag two range-indexed sequences compare by, when `lhs` and
+    /// `rhs` are both `xs[lo..hi]` over lists of one scalar element type. Such
+    /// a pair compares in place: neither range is copied out to be compared.
+    fn range_eq_tag(&self, lhs: &HirExpr, rhs: &HirExpr) -> Option<u8> {
+        let tag = self.sliced_elem_tag(lhs)?;
+        (self.sliced_elem_tag(rhs)? == tag).then_some(tag)
+    }
+
+    /// The comparison tag of the elements `expr` slices, when `expr` is a
+    /// range index over a `Vec`, a slice or a fixed array of plain words,
+    /// floats or strings, and the slice has that element type too.
+    fn sliced_elem_tag(&self, expr: &HirExpr) -> Option<u8> {
+        use gossamer_types::TyKind;
+        let HirExprKind::Index { base, index } = &expr.kind else {
+            return None;
+        };
+        if !matches!(index.kind, HirExprKind::Range { .. }) {
+            return None;
+        }
+        let elem = match self.tcx.kind_of(self.peel_ref_ty(base.ty)) {
+            TyKind::Vec(elem) | TyKind::Slice(elem) => *elem,
+            TyKind::Array { elem, .. } => *elem,
+            _ => return None,
+        };
+        let tag = self.scalar_cmp_tag(elem).filter(|tag| *tag <= 5)?;
+        (self.vec_elem_cmp_tag(expr.ty) == Some(tag)).then_some(tag)
+    }
+
+    /// Emits `gos_rt_vec_range_eq` over the two range indexes [`Self::range_eq_tag`]
+    /// accepted, negated for `!=`. Each side's list and bounds are evaluated
+    /// in the order its slice would evaluate them.
+    fn lower_range_eq(
+        &mut self,
+        op: HirBinaryOp,
+        lhs: &HirExpr,
+        rhs: &HirExpr,
+        elem_tag: u8,
+        span: Span,
+    ) -> Option<Local> {
+        let mut args = Vec::with_capacity(7);
+        for side in [lhs, rhs] {
+            let (list, lo, hi) = self.lower_borrowed_range(side, span)?;
+            args.extend([list, lo, hi].map(|local| Operand::Copy(Place::local(local))));
+        }
+        args.push(Operand::Const(ConstValue::Int(i128::from(elem_tag))));
+        Some(self.lower_container_eq(op, "gos_rt_vec_range_eq", args, span))
+    }
+
+    /// The list a range index reads and its `[lo, hi)` bounds, with a fixed
+    /// array seen through a view in this frame rather than copied.
+    fn lower_borrowed_range(
+        &mut self,
+        expr: &HirExpr,
+        span: Span,
+    ) -> Option<(Local, Local, Local)> {
+        use gossamer_types::TyKind;
+        let HirExprKind::Index { base, index } = &expr.kind else {
+            return None;
+        };
+        let HirExprKind::Range {
+            start,
+            end,
+            inclusive,
+        } = &index.kind
+        else {
+            return None;
+        };
+        let list = self.lower_expr(base)?;
+        let lowered = self.peel_ref_ty(self.locals[list.0 as usize].ty);
+        let base_kind = if matches!(self.tcx.kind_of(lowered), TyKind::Array { .. }) {
+            lowered
+        } else {
+            self.peel_ref_ty(base.ty)
+        };
+        let (lo, hi) = self.lower_range_bounds(
+            list,
+            base_kind,
+            start.as_deref(),
+            end.as_deref(),
+            *inclusive,
+            span,
+        )?;
+        let list = match self.tcx.kind_of(base_kind).clone() {
+            TyKind::Array { elem, len } => {
+                self.coerce_borrow_array_to_vec(list, elem, len, true, false, span)
+            }
+            _ => list,
+        };
+        Some((list, lo, hi))
     }
 
     /// Emits `gos_rt_vec_eq(lhs, rhs, elem_tag)`, negating the result for `!=`.

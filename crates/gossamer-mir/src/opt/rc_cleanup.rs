@@ -441,7 +441,7 @@ pub(crate) fn elide_null_rc_accounting(body: &mut Body) {
     if body.blocks.is_empty() {
         return;
     }
-    let mut borrowed: Vec<Local> = Vec::new();
+    let mut borrowed: HashSet<Local> = HashSet::new();
     for block in &body.blocks {
         for stmt in &block.stmts {
             if let StatementKind::Assign {
@@ -449,13 +449,13 @@ pub(crate) fn elide_null_rc_accounting(body: &mut Body) {
                 ..
             } = &stmt.kind
             {
-                borrowed.push(place.local);
+                borrowed.insert(place.local);
             }
         }
     }
     let entry = null_entry_facts(body, &borrowed);
-    for (bi, block) in body.blocks.iter_mut().enumerate() {
-        let Some(mut null_places) = entry[bi].clone() else {
+    for (block, entry) in body.blocks.iter_mut().zip(entry) {
+        let Some(mut null_places) = entry else {
             continue;
         };
         let mut drop_at: Vec<usize> = Vec::new();
@@ -470,36 +470,89 @@ pub(crate) fn elide_null_rc_accounting(body: &mut Body) {
     }
 }
 
+/// The places known to hold null, grouped by their local: every question
+/// asked of them is about the places of one local.
+#[derive(Clone, Default, PartialEq)]
+struct NullPlaces {
+    /// No local maps to an empty list, so two equal sets compare equal.
+    by_local: HashMap<Local, Vec<Place>>,
+}
+
+impl NullPlaces {
+    fn of(&self, local: Local) -> &[Place] {
+        self.by_local.get(&local).map_or(&[], Vec::as_slice)
+    }
+
+    fn holds(&self, place: &Place) -> bool {
+        self.of(place.local).contains(place)
+    }
+
+    fn insert(&mut self, place: Place) {
+        let known = self.by_local.entry(place.local).or_default();
+        if !known.contains(&place) {
+            known.push(place);
+        }
+    }
+
+    /// Forgets every place a write to `place` may change.
+    fn forget_overlapping(&mut self, place: &Place) {
+        if let Some(known) = self.by_local.get_mut(&place.local) {
+            known.retain(|known| !places_overlap(known, place));
+            if known.is_empty() {
+                self.by_local.remove(&place.local);
+            }
+        }
+    }
+
+    fn forget_local(&mut self, local: Local) {
+        self.by_local.remove(&local);
+    }
+
+    fn clear(&mut self) {
+        self.by_local.clear();
+    }
+
+    /// Keeps only the places `other` knows too.
+    fn keep_common(&mut self, other: &Self) {
+        self.by_local.retain(|local, known| {
+            let theirs = other.of(*local);
+            known.retain(|place| theirs.contains(place));
+            !known.is_empty()
+        });
+    }
+}
+
 /// Moves the null places past `stmt`, answering whether `stmt` releases one
 /// of them and so does nothing.
-fn null_place_step(stmt: &Statement, null_places: &mut Vec<Place>, borrowed: &[Local]) -> bool {
+fn null_place_step(
+    stmt: &Statement,
+    null_places: &mut NullPlaces,
+    borrowed: &HashSet<Local>,
+) -> bool {
     match &stmt.kind {
         StatementKind::Assign { place, rvalue } => {
             if let Rvalue::CallIntrinsic { name, args } = rvalue
                 && null_safe_accounting(name)
                 && let Some((Operand::Copy(target), rest)) = args.split_first()
                 && rest.iter().all(|a| matches!(a, Operand::Const(_)))
-                && null_places.iter().any(|known| known == target)
+                && null_places.holds(target)
             {
                 return true;
             }
+            let is_borrowed = borrowed.contains(&place.local);
             // What a copy or an aggregate carries over from known-null words,
             // read before the write below forgets anything.
-            let carried = if borrowed.contains(&place.local) {
+            let carried = if is_borrowed {
                 Vec::new()
             } else {
                 null_parts_written(place, rvalue, null_places)
             };
-            null_places.retain(|known| !places_overlap(known, place));
-            if matches!(rvalue, Rvalue::Use(Operand::Const(ConstValue::Int(0))))
-                && !borrowed.contains(&place.local)
-            {
-                null_places.push(place.clone());
+            null_places.forget_overlapping(place);
+            if matches!(rvalue, Rvalue::Use(Operand::Const(ConstValue::Int(0)))) && !is_borrowed {
+                null_places.insert(place.clone());
             }
             for known in carried {
-                if !null_places.contains(&known) {
-                    null_places.push(known);
-                }
+                null_places.insert(known);
             }
         }
         StatementKind::StorageLive(_) | StatementKind::StorageDead(_) | StatementKind::Nop => {}
@@ -509,22 +562,21 @@ fn null_place_step(stmt: &Statement, null_places: &mut Vec<Place>, borrowed: &[L
 }
 
 /// The null places left after `terminator` runs.
-fn null_exit(terminator: &Terminator, null_places: &mut Vec<Place>) {
+fn null_exit(terminator: &Terminator, null_places: &mut NullPlaces) {
     match terminator {
         Terminator::Goto { .. } | Terminator::SwitchInt { .. } | Terminator::Assert { .. } => {}
         Terminator::Call {
             destination, args, ..
         } => {
+            null_places.forget_overlapping(destination);
             // A callee may write a local it is handed by slot address.
-            let handed = |local: Local| {
-                args.iter()
-                    .any(|arg| matches!(arg, Operand::Copy(p) if p.local == local))
-            };
-            null_places.retain(|known| !places_overlap(known, destination) && !handed(known.local));
+            for arg in args {
+                if let Operand::Copy(handed) = arg {
+                    null_places.forget_local(handed.local);
+                }
+            }
         }
-        Terminator::Drop { place, .. } => {
-            null_places.retain(|known| !places_overlap(known, place));
-        }
+        Terminator::Drop { place, .. } => null_places.forget_overlapping(place),
         Terminator::Return | Terminator::Resume | Terminator::Unreachable | Terminator::Panic { .. } => {
             null_places.clear();
         }
@@ -533,7 +585,7 @@ fn null_exit(terminator: &Terminator, null_places: &mut Vec<Place>) {
 
 /// The places known null on entry to each block, the intersection over its
 /// predecessors; `None` for a block never reached.
-fn null_entry_facts(body: &Body, borrowed: &[Local]) -> Vec<Option<Vec<Place>>> {
+fn null_entry_facts(body: &Body, borrowed: &HashSet<Local>) -> Vec<Option<NullPlaces>> {
     let n_blocks = body.blocks.len();
     let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n_blocks];
     for (bi, block) in body.blocks.iter().enumerate() {
@@ -543,17 +595,17 @@ fn null_entry_facts(body: &Body, borrowed: &[Local]) -> Vec<Option<Vec<Place>>> 
             }
         }
     }
-    let mut entry: Vec<Option<Vec<Place>>> = vec![None; n_blocks];
-    entry[0] = Some(Vec::new());
-    let mut exit: Vec<Option<Vec<Place>>> = vec![None; n_blocks];
+    let mut entry: Vec<Option<NullPlaces>> = vec![None; n_blocks];
+    entry[0] = Some(NullPlaces::default());
+    let mut exit: Vec<Option<NullPlaces>> = vec![None; n_blocks];
     let mut changed = true;
     while changed {
         changed = false;
         for bi in 0..n_blocks {
             let incoming = if bi == 0 {
-                Some(Vec::new())
+                Some(NullPlaces::default())
             } else {
-                let mut met: Option<Vec<Place>> = None;
+                let mut met: Option<NullPlaces> = None;
                 for &pred in &preds[bi] {
                     let Some(facts) = &exit[pred] else {
                         continue;
@@ -561,7 +613,7 @@ fn null_entry_facts(body: &Body, borrowed: &[Local]) -> Vec<Option<Vec<Place>>> 
                     met = Some(match met {
                         None => facts.clone(),
                         Some(mut so_far) => {
-                            so_far.retain(|place| facts.contains(place));
+                            so_far.keep_common(facts);
                             so_far
                         }
                     });
@@ -592,13 +644,13 @@ fn null_entry_facts(body: &Body, borrowed: &[Local]) -> Vec<Option<Vec<Place>>> 
 /// The places below `place` that hold null once `place = rvalue` runs: the
 /// zero operands of an aggregate, and the known-null parts of a copied or
 /// aggregated value, at the same paths below the destination.
-fn null_parts_written(place: &Place, rvalue: &Rvalue, null_places: &[Place]) -> Vec<Place> {
+fn null_parts_written(place: &Place, rvalue: &Rvalue, null_places: &NullPlaces) -> Vec<Place> {
     let below = |src: &Place, prefix: Vec<Projection>| -> Vec<Place> {
         null_places
+            .of(src.local)
             .iter()
             .filter(|known| {
-                known.local == src.local
-                    && known.projection.len() > src.projection.len()
+                known.projection.len() > src.projection.len()
                     && known.projection.starts_with(&src.projection)
             })
             .map(|known| {
@@ -835,6 +887,10 @@ fn helper_reads_only(name: &str, index: usize) -> bool {
                 | "gos_rt_vec_eq"
         )
     {
+        return true;
+    }
+    // Two ranges compared in place: each list is followed by its bounds.
+    if name == "gos_rt_vec_range_eq" && matches!(index, 0 | 3) {
         return true;
     }
     // The JSON writer only copies the text in argument 1, and a joined step
