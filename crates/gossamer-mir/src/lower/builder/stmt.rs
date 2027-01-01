@@ -176,6 +176,7 @@ impl<'a> Builder<'a> {
         for block in &mut self.blocks {
             rename_local_in_block(block, value, binding);
         }
+        self.carrier_reads.rename(value, binding);
         true
     }
 
@@ -195,6 +196,7 @@ impl<'a> Builder<'a> {
         for block in &mut self.blocks {
             rename_local_in_block(block, value, binding);
         }
+        self.carrier_reads.rename(value, binding);
         true
     }
 
@@ -234,6 +236,7 @@ impl<'a> Builder<'a> {
             for block in &mut self.blocks {
                 rename_local_in_block(block, value, binding);
             }
+            self.carrier_reads.rename(value, binding);
             return true;
         }
         // `Some(..)` / `Ok(..)` / `Err(..)` lower to a `gos_rt_result_new`
@@ -305,36 +308,7 @@ impl<'a> Builder<'a> {
     /// one: the binding takes the handles as they are, and the RC schedule
     /// gives the caller's share back.
     pub(crate) fn is_owned_carrier_payload(&self, value: Local) -> bool {
-        let Some(carrier) = self
-            .blocks
-            .iter()
-            .flat_map(|b| b.stmts.iter())
-            .find_map(|stmt| {
-                let StatementKind::Assign { place, rvalue } = &stmt.kind else {
-                    return None;
-                };
-                if place.local != value || !place.projection.is_empty() {
-                    return None;
-                }
-                let Rvalue::CallIntrinsic { name, args } = rvalue else {
-                    return None;
-                };
-                if !matches!(
-                    *name,
-                    "gos_rt_result_payload"
-                        | "gos_rt_result_payload_f64"
-                        | "gos_enum_load"
-                        | "gos_enum_slot_ptr"
-                        | "gos_enum_word_addr"
-                ) {
-                    return None;
-                }
-                match args.first() {
-                    Some(Operand::Copy(p)) if p.projection.is_empty() => Some(p.local),
-                    _ => None,
-                }
-            })
-        else {
+        let Some(carrier) = self.carrier_reads.carrier_of(value) else {
             return false;
         };
         self.blocks.iter().any(|block| match &block.terminator {
@@ -370,18 +344,10 @@ impl<'a> Builder<'a> {
     /// a by-value use of it is a move exactly as a use of a fresh call result
     /// is - copying it would leave the original with no owner.
     pub(crate) fn holds_owned_carrier_payload(&self, local: Local) -> bool {
-        self.blocks.iter().flat_map(|b| b.stmts.iter()).any(|stmt| {
-            matches!(
-                &stmt.kind,
-                StatementKind::Assign {
-                    place,
-                    rvalue: Rvalue::Use(Operand::Copy(src)),
-                } if place.local == local
-                    && place.projection.is_empty()
-                    && src.projection.is_empty()
-                    && self.is_owned_carrier_payload(src.local)
-            )
-        })
+        self.carrier_reads
+            .copied_into(local)
+            .iter()
+            .any(|source| self.is_owned_carrier_payload(*source))
     }
 
     /// Whether `let pattern = init` may share `value` rather than copy it:
@@ -1807,6 +1773,92 @@ fn is_container_ctor(name: &str) -> bool {
                 | "gos_rt_queue_from_vec_i64"
                 | "gos_rt_stack_from_vec_i64"
         )
+}
+
+/// The statements two questions about carrier payloads read, recorded as each
+/// statement is emitted so neither question walks the whole body.
+#[derive(Default)]
+pub(crate) struct CarrierReads {
+    /// `local = <payload read>(carrier, ..)`: per assigned local, the block
+    /// and order each such statement was emitted in, and the carrier it read.
+    loads: HashMap<Local, Vec<(usize, u64, Local)>>,
+    /// `local = source`, whole local to whole local: per assigned local, the
+    /// sources.
+    copies: HashMap<Local, Vec<Local>>,
+    emitted: u64,
+}
+
+impl CarrierReads {
+    /// Notes `place = rvalue`, about to be appended to `block`.
+    pub(crate) fn record(&mut self, block: usize, place: &Place, rvalue: &Rvalue) {
+        if !place.projection.is_empty() {
+            return;
+        }
+        match rvalue {
+            Rvalue::CallIntrinsic { name, args }
+                if matches!(
+                    *name,
+                    "gos_rt_result_payload"
+                        | "gos_rt_result_payload_f64"
+                        | "gos_enum_load"
+                        | "gos_enum_slot_ptr"
+                        | "gos_enum_word_addr"
+                ) =>
+            {
+                if let Some(Operand::Copy(carrier)) = args.first()
+                    && carrier.projection.is_empty()
+                {
+                    self.emitted += 1;
+                    self.loads.entry(place.local).or_default().push((
+                        block,
+                        self.emitted,
+                        carrier.local,
+                    ));
+                }
+            }
+            Rvalue::Use(Operand::Copy(source)) if source.projection.is_empty() => {
+                self.copies
+                    .entry(place.local)
+                    .or_default()
+                    .push(source.local);
+            }
+            _ => {}
+        }
+    }
+
+    /// The carrier the first payload read into `value` reads, in block order.
+    fn carrier_of(&self, value: Local) -> Option<Local> {
+        self.loads
+            .get(&value)?
+            .iter()
+            .min_by_key(|(block, order, _)| (*block, *order))
+            .map(|(_, _, carrier)| *carrier)
+    }
+
+    /// The locals copied whole into `local`.
+    fn copied_into(&self, local: Local) -> &[Local] {
+        self.copies.get(&local).map_or(&[], Vec::as_slice)
+    }
+
+    /// Follows a rename of every mention of `from` to `to` in the body.
+    pub(crate) fn rename(&mut self, from: Local, to: Local) {
+        if let Some(moved) = self.loads.remove(&from) {
+            self.loads.entry(to).or_default().extend(moved);
+        }
+        for (_, _, carrier) in self.loads.values_mut().flatten() {
+            if *carrier == from {
+                *carrier = to;
+            }
+        }
+        if let Some(moved) = self.copies.remove(&from) {
+            self.copies.entry(to).or_default().extend(moved);
+        }
+        for source in self.copies.values_mut().flatten() {
+            if *source == from {
+                *source = to;
+            }
+        }
+    }
 }
 
 /// Replaces every mention of `from` in `block` with `to`.

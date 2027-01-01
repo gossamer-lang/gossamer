@@ -28,6 +28,8 @@ fn main() {
 }
 "#;
 
+// Readiness comes before the address is printed, so a signal sent once the
+// address is read finds the shutdown sequence in place.
 const SERVER: &str = r#"
 use std::{errors, http, lifecycle}
 
@@ -40,9 +42,9 @@ fn main() {
     if let Err(e) = s.listen("127.0.0.1:0") {
         panic(f"listen: {e}")
     }
+    lifecycle::ready()
     println(s.addr())
     spawn(|| s.serve(hello))
-    lifecycle::ready()
     lifecycle::await_shutdown()
     println("drained")
 }

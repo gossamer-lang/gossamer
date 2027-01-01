@@ -9,6 +9,7 @@
 - Fixed: native builds leaked memory when a loop assigned a new list to `grid[i]` in a function that also had a value with `impl Drop`.
 - Fixed: native builds could crash after `?` returned `None` from a function whose own `Option` holds a larger struct than the one `?` read.
 - Fixed: a Windows release build could take minutes when a short `for` loop over a constant range called many functions.
+- A very long function compiles about three times faster, in `gos run` and in builds.
 - `a[x..y] == b[p..q]` and `!=` compare the two ranges in place. They used to copy both first.
 - Release builds re-read a list's length less often in long stretches of code.
 - Freeing a `json::Value` that nothing else uses is cheaper in native builds.

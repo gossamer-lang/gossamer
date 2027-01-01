@@ -53,9 +53,32 @@ pub(crate) fn forward_moved_temporaries(body: &mut Body, tcx: &TyCtxt) {
             ) && !crate::lower::carrier_ref::is_two_word_carrier(tcx, decl.ty)
         })
         .collect();
+    let mut facts = BodyFacts {
+        borrowed: borrowed_locals(body),
+        preds: predecessor_lists(body),
+        sites: local_sites(body),
+    };
     // Each round removes one whole-local copy and adds none, so this ends.
-    while let Some(forward) = find_forward(body, tcx, return_slot_free, &wide) {
-        apply_forward(body, &forward);
+    // A sweep goes on from the move it last built in place, and sweeps repeat
+    // until one finds no move at all: a move a later one made possible is
+    // found by the next sweep.
+    loop {
+        let mut applied = false;
+        let mut start = (0, 0);
+        while let Some(forward) =
+            find_forward(body, tcx, return_slot_free, &wide, &facts, start)
+        {
+            start = (
+                forward.moved.block,
+                forward.moved.stmt.map_or(0, |si| si + 1),
+            );
+            apply_forward(body, &forward, &mut facts.sites);
+            debug_assert!(!verify_sites() || facts.sites == local_sites(body));
+            applied = true;
+        }
+        if !applied {
+            break;
+        }
     }
     if return_slot_free && let Some(forward) = find_return_forward(body, tcx, &wide) {
         apply_return_forward(body, &forward);
@@ -90,7 +113,20 @@ struct ReturnForward {
 /// into its destination only when that storage stays in the frame, and names
 /// the carrier's box for one that leaves through the return.
 fn defined_by_runtime_call(body: &Body, tcx: &TyCtxt, local: Local, into: Local) -> bool {
-    body.blocks.iter().any(|block| {
+    defined_by_runtime_call_in(body, tcx, local, into, 0..body.blocks.len())
+}
+
+/// [`defined_by_runtime_call`] over `blocks` alone: every block whose
+/// terminator mentions `local`, which holds each call that defines it.
+fn defined_by_runtime_call_in(
+    body: &Body,
+    tcx: &TyCtxt,
+    local: Local,
+    into: Local,
+    blocks: impl IntoIterator<Item = usize>,
+) -> bool {
+    blocks.into_iter().any(|index| {
+        let block = &body.blocks[index];
         matches!(&block.terminator,
             Terminator::Call {
                 callee: Operand::Const(ConstValue::Str(name)),
@@ -390,17 +426,33 @@ fn local_sites(body: &Body) -> Vec<Vec<MirSite>> {
     sites
 }
 
+/// What every round of forwarding reads of the body.
+struct BodyFacts {
+    /// Every site that mentions each local, kept up as moves are built in
+    /// place.
+    sites: Vec<Vec<MirSite>>,
+    /// Locals whose address is taken; no round takes one.
+    borrowed: Vec<bool>,
+    /// Each block's predecessors; no round changes where a block leads.
+    preds: Vec<Vec<usize>>,
+}
+
 fn find_forward(
     body: &Body,
     tcx: &TyCtxt,
     return_slot_free: bool,
     wide: &[bool],
+    facts: &BodyFacts,
+    start: (usize, usize),
 ) -> Option<Forward> {
-    let sites = local_sites(body);
-    let borrowed = borrowed_locals(body);
-    let preds = predecessor_lists(body);
-    for (bi, block) in body.blocks.iter().enumerate() {
-        for (si, stmt) in block.stmts.iter().enumerate() {
+    let BodyFacts {
+        sites,
+        borrowed,
+        preds,
+    } = facts;
+    for (bi, block) in body.blocks.iter().enumerate().skip(start.0) {
+        let first = if bi == start.0 { start.1 } else { 0 };
+        for (si, stmt) in block.stmts.iter().enumerate().skip(first) {
             let StatementKind::Assign {
                 place,
                 rvalue: Rvalue::Use(Operand::Copy(source)),
@@ -429,7 +481,7 @@ fn find_forward(
                 stmt: Some(si),
             };
             if let Some(forward) =
-                plan_forward(body, tcx, &sites[from.0 as usize], &preds, from, into, moved)
+                plan_forward(body, tcx, &sites[from.0 as usize], preds, from, into, moved)
             {
                 return Some(forward);
             }
@@ -542,7 +594,11 @@ fn whole_definitions(
     if defs.is_empty() {
         return None;
     }
-    if defined_by_runtime_call(body, tcx, from, into) {
+    let ending = from_sites
+        .iter()
+        .filter(|site| site.stmt.is_none())
+        .map(|site| site.block);
+    if defined_by_runtime_call_in(body, tcx, from, into, ending) {
         return None;
     }
     if defs.len() > 1
@@ -765,7 +821,7 @@ fn region_window(
     Some((window, every_path))
 }
 
-fn apply_forward(body: &mut Body, forward: &Forward) {
+fn apply_forward(body: &mut Body, forward: &Forward, sites: &mut Vec<Vec<MirSite>>) {
     let Forward {
         from,
         into,
@@ -773,15 +829,14 @@ fn apply_forward(body: &mut Body, forward: &Forward) {
         zeroed,
         ..
     } = *forward;
-    let from_sites = local_sites(body).swap_remove(from.0 as usize);
+    let from_sites = std::mem::take(&mut sites[from.0 as usize]);
     // The releases of `into`'s previous value run before it is rebuilt.
     let hoisted: Vec<Statement> = forward
         .hoisted
         .iter()
         .filter_map(|site| {
-            let stmt = &mut body.blocks[site.block].stmts[site.stmt?];
-            let taken = stmt.clone();
-            stmt.kind = StatementKind::Nop;
+            let taken = body.blocks[site.block].stmts[site.stmt?].clone();
+            remove_statement(body, sites, *site);
             Some(taken)
         })
         .collect();
@@ -808,23 +863,70 @@ fn apply_forward(body: &mut Body, forward: &Forward) {
     }
     // Everything else that names the temporary zeroes or releases nothing.
     let moved_index = moved.stmt.unwrap_or_default();
+    let mut renamed = Vec::new();
     for site in from_sites {
         if forward.defs.contains(&site) || forward.window.contains(&site) {
+            renamed.push(site);
             continue;
         }
-        if let Some(si) = site.stmt {
-            body.blocks[site.block].stmts[si].kind = StatementKind::Nop;
+        if site.stmt.is_some() {
+            remove_statement(body, sites, site);
         }
     }
     for si in moved_index..=moved_index + zeroed {
-        body.blocks[moved.block].stmts[si].kind = StatementKind::Nop;
+        remove_statement(
+            body,
+            sites,
+            MirSite {
+                block: moved.block,
+                stmt: Some(si),
+            },
+        );
     }
+    // What named the temporary and stays now names `into`.
+    let into_sites = &mut sites[into.0 as usize];
+    into_sites.extend(renamed);
+    into_sites.sort_unstable_by_key(site_order);
+    into_sites.dedup();
     // Hoisting is planned only for a single definition.
-    if let [def] = forward.defs.as_slice() {
+    if let [def] = forward.defs.as_slice()
+        && !hoisted.is_empty()
+    {
         let block = &mut body.blocks[def.block];
         let at = def.stmt.unwrap_or(block.stmts.len());
         block.stmts.splice(at..at, hoisted);
+        // The statements after the insertion have new indices.
+        *sites = local_sites(body);
     }
+}
+
+/// The order sites are listed in: by block, a block's terminator last.
+fn site_order(site: &MirSite) -> (usize, usize) {
+    (site.block, site.stmt.unwrap_or(usize::MAX))
+}
+
+/// Empties the statement at `site` and drops the site from every local it
+/// mentions.
+fn remove_statement(body: &mut Body, sites: &mut [Vec<MirSite>], site: MirSite) {
+    let Some(si) = site.stmt else { return };
+    let stmt = &mut body.blocks[site.block].stmts[si];
+    let mut mentioned = Vec::new();
+    statement_locals(&stmt.kind, &mut mentioned);
+    stmt.kind = StatementKind::Nop;
+    for local in mentioned {
+        if let Some(list) = sites.get_mut(local.0 as usize)
+            && let Ok(at) = list.binary_search_by_key(&site_order(&site), site_order)
+        {
+            list.remove(at);
+        }
+    }
+}
+
+/// Whether each round checks the sites it kept against a fresh reading of the
+/// body: set `GOS_VERIFY_MOVE_SITES` in a build with debug assertions.
+fn verify_sites() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("GOS_VERIFY_MOVE_SITES").is_some())
 }
 
 /// Replaces every read of `from` in `term` with `to`.

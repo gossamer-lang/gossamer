@@ -167,6 +167,9 @@ pub(crate) struct Builder<'a> {
     /// a fold's accumulator, a collection a constructor filled - so a binding
     /// initialised from one takes the value as it is.
     pub(crate) fresh_results: std::collections::HashSet<Local>,
+    /// What `is_owned_carrier_payload` and `holds_owned_carrier_payload`
+    /// read of the statements built so far, kept as each is emitted.
+    pub(crate) carrier_reads: stmt::CarrierReads,
     /// Per-local field layout for synthesised aggregates produced by
     /// the declarative `flag::define(...)` lowering. Maps the result
     /// local to a `Vec<(long_name, cell_kind)>` indexed by field

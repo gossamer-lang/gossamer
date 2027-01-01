@@ -310,6 +310,9 @@ impl<'a> Builder<'a> {
         if self.current.is_none() {
             return;
         }
+        if let Some(block) = self.current {
+            self.carrier_reads.record(block.0 as usize, &place, &rvalue);
+        }
         let stmt = Statement {
             kind: StatementKind::Assign { place, rvalue },
             span,
