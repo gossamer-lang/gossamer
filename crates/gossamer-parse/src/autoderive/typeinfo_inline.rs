@@ -1539,6 +1539,25 @@ fn specialize_template(
             .cloned()
             .collect(),
     };
+    // A substituted parameter's bounds still hold the type it stands for to
+    // account, so each becomes a predicate on that type for the checker.
+    for param in &decl.generics.params {
+        let gossamer_ast::GenericParam::Type { name, bounds, .. } = param else {
+            continue;
+        };
+        if bounds.is_empty() {
+            continue;
+        }
+        if let Some((_, replacement)) = substitutions
+            .iter()
+            .find(|(substituted, _)| *substituted == name.name)
+        {
+            copy.where_clause.predicates.push(gossamer_ast::WherePredicate {
+                bounded: replacement.clone(),
+                bounds: bounds.clone(),
+            });
+        }
+    }
 
     let mut sub = SubstTypeParam { substitutions };
     for param in &mut copy.generics.params {
@@ -1567,6 +1586,12 @@ fn specialize_template(
     }
 
     let mut renum = InlineForRenum { ids };
+    for predicate in &mut copy.where_clause.predicates {
+        renum.visit_type(&mut predicate.bounded);
+        for bound in &mut predicate.bounds {
+            renum.visit_type_path(&mut bound.path);
+        }
+    }
     for p in &mut copy.params {
         if let FnParam::Typed { pattern, ty, .. } = p {
             renum.visit_pattern(pattern);

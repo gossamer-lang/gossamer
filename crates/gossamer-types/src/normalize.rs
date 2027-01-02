@@ -47,18 +47,24 @@ pub fn normalize_caller_side_spellings(
     let _ = crate::std_fn_eta::expand_std_fn_values(sf, resolutions);
     diagnostics.extend(crate::data_first::rotate_data_first_calls(sf, resolutions));
     name_display_channel(&mut sf.items);
-    // A method name several types declare with different parameters is
-    // rewritten against the declaration its receiver's type reaches, which
-    // only a check of the otherwise canonical program can say.
-    if !deferred.is_empty() {
+    // A method call with labelled or omitted arguments is rewritten against the
+    // declaration its receiver's type reaches, which only a check of the
+    // otherwise canonical program can say. Settling one call can give the
+    // receiver of another its type, as a closure argument's parameter has.
+    let mut waiting = deferred;
+    while !waiting.is_empty() {
         let receivers =
-            crate::checker::receiver_owners(sf, resolutions, deferred.iter().map(|d| d.call));
-        diagnostics.extend(gossamer_resolve::resolve_deferred_method_arguments(
+            crate::checker::receiver_owners(sf, resolutions, waiting.iter().map(|d| d.call));
+        let settles_more = !receivers.is_empty() && receivers.len() < waiting.len();
+        let (found, rest) = gossamer_resolve::resolve_deferred_method_arguments(
             sf,
             resolutions,
-            deferred,
+            waiting,
             &|call| receivers.get(&call).cloned(),
-        ));
+            !settles_more,
+        );
+        diagnostics.extend(found);
+        waiting = rest;
     }
     diagnostics
 }

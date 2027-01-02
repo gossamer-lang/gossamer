@@ -410,7 +410,7 @@ impl Fetcher {
             ))
         })?;
         let bare_dir = cache_root.join("git").join(sha256::hex(url.as_bytes()));
-        ensure_git_clone(url, &bare_dir).map_err(|e| {
+        let _lock = hold_git_clone(hardened_git, url, &bare_dir).map_err(|e| {
             CacheError::Unsupported(format!("{}: git fetch failed: {e}", resolved.id))
         })?;
         // A branch or tag is resolved against the clone that was just
@@ -786,19 +786,30 @@ fn refresh_git_clone(mut git: Command, bare_dir: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Ensures `bare_dir` contains a bare clone of `url`, creating it
-/// (or refreshing) as needed.
-fn ensure_git_clone(url: &str, bare_dir: &Path) -> std::io::Result<()> {
-    if keep_usable_clone(bare_dir)? {
-        return refresh_git_clone(hardened_git(), bare_dir);
-    }
+/// Brings the clone of `url` at `bare_dir` up to date and answers its lock.
+/// Every project that depends on a repository shares one clone, which `git`
+/// does not let two processes update or create at once, so they take turns
+/// for as long as each holds the lock.
+fn hold_git_clone(git: impl Fn() -> Command, url: &str, bare_dir: &Path) -> std::io::Result<File> {
     if let Some(parent) = bare_dir.parent() {
         std::fs::create_dir_all(parent)?;
+    }
+    let lock = File::create(bare_dir.with_extension("lock"))?;
+    lock.lock()?;
+    ensure_git_clone(git, url, bare_dir)?;
+    Ok(lock)
+}
+
+/// Ensures `bare_dir` contains a bare clone of `url`, creating it
+/// (or refreshing) as needed through the command `git` makes.
+fn ensure_git_clone(git: impl Fn() -> Command, url: &str, bare_dir: &Path) -> std::io::Result<()> {
+    if keep_usable_clone(bare_dir)? {
+        return refresh_git_clone(git(), bare_dir);
     }
     // `--` separates options from the positional repository and target
     // directory, so a URL that slipped a leading `-` past validation
     // still cannot be read as an option.
-    let out = hardened_git()
+    let out = git()
         .arg("clone")
         .arg("--bare")
         .arg("--")
@@ -951,6 +962,41 @@ mod git_source_tests {
         super::refresh_git_clone(Command::new("git"), &cache).unwrap();
         assert_eq!(super::resolve_git_ref(&cache, "v0.1.0").unwrap(), moved);
         assert_eq!(super::resolve_git_ref(&cache, "main").unwrap(), moved);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // Parallel `gos` processes share one clone of a repository.
+    #[test]
+    fn parallel_fetches_of_one_repository_all_succeed() {
+        use std::process::Command;
+        let dir = std::env::temp_dir().join(format!("gos-git-parallel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let upstream = dir.join("upstream");
+        let cache = dir.join("git").join("cache");
+        let up = upstream.to_str().unwrap();
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?} failed");
+        };
+        git(&["init", "-q", up]);
+        for round in 0..4 {
+            git(&["-C", up, "commit", "-q", "--allow-empty", "-m", "next"]);
+            let tag = format!("v0.{round}.0");
+            git(&["-C", up, "tag", &tag]);
+            std::thread::scope(|scope| {
+                for _ in 0..8 {
+                    scope.spawn(|| {
+                        let _lock =
+                            super::hold_git_clone(|| Command::new("git"), up, &cache).unwrap();
+                        super::resolve_git_ref(&cache, &tag).unwrap();
+                    });
+                }
+            });
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

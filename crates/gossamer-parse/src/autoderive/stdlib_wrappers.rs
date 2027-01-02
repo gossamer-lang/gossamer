@@ -2049,10 +2049,16 @@ impl __gos_json_Decoder {
 "#;
 
 /// `std::encoding::json::entries`: an object's members as `(key, value)`
-/// pairs in key order, written over `keys` and `get` so every tier walks the
-/// object the way those do.
+/// pairs in key order. Compiled code fills the list in one pass over the
+/// object; where that does not apply the list is made with `keys` and `get`.
 const JSON_ENTRIES_WRAPPERS: &str = r"
 fn __gos_json_entries(value: json::Value) -> Option<Vec<(String, json::Value)>> {
+    let count: i64 = __gos_json_member_count_raw(value)
+    if count >= 0 {
+        let mut listed: Vec<(String, json::Value)> = Vec::with_capacity(count)
+        let filled: i64 = __gos_json_entries_into_raw(value, listed)
+        if filled == count { return Some(listed) }
+    }
     let keys = json::keys(value)?
     let mut members: Vec<(String, json::Value)> = Vec::with_capacity(keys.len())
     for key in keys {

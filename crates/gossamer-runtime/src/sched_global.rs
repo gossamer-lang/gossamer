@@ -1347,6 +1347,19 @@ pub(crate) fn live_worker_count() -> usize {
     scheduler().live_worker_count()
 }
 
+/// Whether worker `index` sleeps until one of its sockets or timers is
+/// ready, which wakes it. `false` for an index no worker runs at.
+#[cfg(target_os = "linux")]
+pub(crate) fn worker_parked(index: usize) -> bool {
+    scheduler().worker_parked(index)
+}
+
+/// The index of the scheduler worker the caller runs on, if it is one.
+#[cfg(target_os = "linux")]
+pub(crate) fn current_worker() -> Option<usize> {
+    crate::sched::multi::current_worker_index()
+}
+
 /// Gives the calling goroutine's worker to the others ready to run on it,
 /// and continues after them.
 pub(crate) fn yield_goroutine() {
@@ -1633,11 +1646,9 @@ mod tests {
             // SAFETY: `reader_path` is an owned, NUL-terminated FIFO path and
             // the C-ABI helper accepts it for the duration of this call.
             let raw = unsafe { crate::c_abi::fs::gos_rt_fs_read_to_string(reader_path.as_ptr()) };
-            if !raw.is_null() {
-                // SAFETY: the C-ABI helper returns either null or an owned
-                // CString allocation, so this consumes exactly that allocation.
-                drop(unsafe { CString::from_raw(raw) });
-            }
+            // SAFETY: the C-ABI helper returns null or a runtime string with one
+            // share, which this gives back.
+            unsafe { crate::c_abi::string::gos_rt_str_free(raw) };
             reader_done.store(true, Ordering::Release);
         }));
         let peer = std::sync::Arc::clone(&peer_ran);

@@ -1,0 +1,20 @@
+// `()` has one value, so two `Ok(())` are equal whatever the error type is,
+// and a unit field never decides a comparison.
+use std::errors
+
+fn positive(n: i64) -> Result<(), errors::Error> {
+    if n > 0 { Ok(()) } else { Err(errors::new("not positive")) }
+}
+
+fn named(n: i64) -> Result<(), String> {
+    if n > 0 { Ok(()) } else { Err("not positive") }
+}
+
+fn main() {
+    println(f"{positive(1) == Ok(())} {positive(1) != Ok(())} {positive(0) == Ok(())}")
+    println(f"{named(1) == Ok(())} {named(0) == Ok(())} {named(0) == Err("not positive")}")
+    let some: Option<()> = Some(())
+    println(f"{some == Some(())} {some == None}")
+    let pairs = #[((), 1), ((), 2)]
+    println(f"{pairs[0] == pairs[1]} {pairs[0] == ((), 1)}")
+}

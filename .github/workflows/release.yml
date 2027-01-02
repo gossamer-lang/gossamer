@@ -62,17 +62,6 @@ jobs:
         with:
           tool: cargo-deb,cargo-generate-rpm
 
-      - name: Stage tarball payload
-        run: |
-          BASE="gos-${VERSION}-linux-x86_64"
-          mkdir "$BASE"
-          cp target/release/gos "$BASE/"
-          cp target/release/libgossamer_runtime.a "$BASE/"
-          cp README.md LICENSE "$BASE/"
-          cp scripts/install.sh "$BASE/"
-          chmod +x "$BASE/install.sh"
-          tar -czf "${BASE}.tar.gz" "$BASE"
-
       # Fully static musl build of the toolchain, shipped alongside the
       # glibc build for distro-independent use. `gos` links no libLLVM (it
       # shells out to llc/opt), so the only native code is Rust plus a few
@@ -98,13 +87,33 @@ jobs:
           sudo apt-get install -y musl-tools
           CC_x86_64_unknown_linux_musl=musl-gcc \
             cargo build --release --target x86_64-unknown-linux-musl --bin gos
+
+      - name: Install LLVM 22
+        uses: ./.github/actions/install-llvm
+
+      # The archives programs link, laid out by which runtime code ran while a
+      # training program did its work. Both replace the ones cargo built above.
+      - name: Build the runtime archives from a recorded profile
+        run: |
+          rustup component add llvm-tools
+          scripts/runtime-profile/record.sh x86_64-unknown-linux-gnu \
+            target/release/libgossamer_runtime.a
           CC_x86_64_unknown_linux_musl=musl-gcc \
-            scripts/build-runtime-archive.sh x86_64-unknown-linux-musl
+            scripts/runtime-profile/record.sh x86_64-unknown-linux-musl \
+            target/x86_64-unknown-linux-musl/release/libgossamer_runtime.a
           cp target/x86_64-unknown-linux-musl/release/libgossamer_runtime.a \
              target/release/libgossamer_runtime-musl.a
+
+      - name: Stage tarball payload
+        run: |
           BASE="gos-${VERSION}-linux-x86_64"
-          cp target/release/libgossamer_runtime-musl.a \
-             "$BASE/libgossamer_runtime-musl.a"
+          mkdir "$BASE"
+          cp target/release/gos "$BASE/"
+          cp target/release/libgossamer_runtime.a "$BASE/"
+          cp target/release/libgossamer_runtime-musl.a "$BASE/"
+          cp README.md LICENSE "$BASE/"
+          cp scripts/install.sh "$BASE/"
+          chmod +x "$BASE/install.sh"
           tar -czf "${BASE}.tar.gz" "$BASE"
 
       - name: Stage static musl tarball

@@ -21,6 +21,20 @@ use super::json_ref::{JsonRef, Num};
 use super::*;
 
 pub mod edit;
+mod handle;
+mod node;
+
+use gossamer_core::json::{ParsedTape, TapeKind};
+pub use handle::GosJson;
+use handle::{
+    HandleRun, HandleWords, TreeRef, handle_list, json_box, json_free, json_handle,
+    share_json_handle, take_json_handle,
+};
+pub(crate) use handle::{JsonPlace, json_clone_handle, json_free_run, json_retain};
+use node::{BuiltNode, Items, JsonNode, Lying, Members};
+
+/// The tree a built node reads as, made once.
+type OnceTree = std::sync::OnceLock<serde_json::Value>;
 
 /// The serde_json tree of a document the language's parser read.
 fn serde_from_core(value: gossamer_core::json::Value) -> serde_json::Value {
@@ -54,36 +68,9 @@ fn serde_from_core(value: gossamer_core::json::Value) -> serde_json::Value {
 // backend sees it.
 // ---------------------------------------------------------------
 
-/// Heap-allocated JSON node. The compiled tier shuttles raw
-/// `*mut GosJson` pointers through normal i64 slots; the runtime
-/// owns every node exclusively (each helper that "returns" a value
-/// boxes a fresh node). Lifetime tied to the next
-/// `gos_rt_gc_reset` only for the cstring helpers - JSON nodes are
-/// Heap-allocated JSON node. The compiled tier shuttles raw
-/// `*mut GosJson` pointers through normal i64 slots; each handle
-/// carries a shared `Arc<serde_json::Value>` keeping the parsed
-/// tree alive plus a stable interior pointer naming the specific
-/// sub-node this handle refers to.
-///
-/// Why this shape: `serde_json::Value::clone()` is O(N) on a
-/// nested tree. Previously every `gos_rt_json_get` call deep-cloned
-/// the matched child and `Box`-leaked the copy, so a single askq
-/// chat round walked a 10-deep delta tree per chunk × 200 chunks
-/// = thousands of multi-KB clones leaking permanently. The
-/// `Arc<Value>`-shared model bumps a refcount instead of cloning;
-/// child views are interior pointers into the same allocation.
-/// Tree storage drops when the last GosJson referencing it is
-/// freed (or, today, when the GC reclaims its leaked Box).
-///
-/// **Pointer stability:** `Arc::new(value)` allocates the Value on
-/// the heap via the global allocator. The Value's address never
-/// moves while any `Arc` referencing it lives, so the
-/// `view: *const Value` field is stable for the GosJson's
-/// lifetime. This is the same trick `Pin<Arc<T>>` uses;
-/// formalising it via `Pin` would not change the layout.
-///
-/// See `~/dev/contexts/lang/fix_architecture_ownership.md`
-/// Stage 2 (final form).
+/// What a `json::Value` reads from, shared by every handle onto a part of it.
+/// It does not move or change while it is shared, so a handle can name a part
+/// by its node, or by its address in a `serde_json::Value`.
 enum JsonTree {
     Value(serde_json::Value),
     /// A parsed document, read where it lies.
@@ -92,149 +79,14 @@ enum JsonTree {
     Built(BuiltNode),
 }
 
-/// An array or object built from other values, each read where it already
-/// lies: building one costs a handle per child, not a copy of the child, so a
-/// value rebuilt level by level costs its size once and not once per level.
-pub(crate) enum JsonNode {
-    Array(Vec<GosJson>),
-    /// Members in key order, one per key.
-    Object(Vec<(JsonKey, GosJson)>),
-}
-
-/// The name of a built object's member.
-pub(crate) enum JsonKey {
-    Owned(String),
-    /// The key string of a parsed document, read where it lies.
-    Parsed(GosJson),
-}
-
-impl JsonKey {
-    fn text(&self) -> Cow<'_, str> {
-        match self {
-            Self::Owned(name) => Cow::Borrowed(name.as_str()),
-            Self::Parsed(key) => key.json_ref().string().unwrap_or_default(),
-        }
-    }
-
-    fn share(&self) -> Self {
-        match self {
-            Self::Owned(name) => Self::Owned(name.clone()),
-            Self::Parsed(key) => Self::Parsed(key.share()),
-        }
-    }
-}
-
-impl JsonNode {
-    /// An object of `pairs`, the last of a repeated key kept, as inserting
-    /// them into a map in turn leaves it.
-    fn object(mut pairs: Vec<(String, GosJson)>) -> Self {
-        // A stable sort keeps equal keys in the order they were given.
-        pairs.sort_by(|a, b| a.0.cmp(&b.0));
-        let mut members: Vec<(JsonKey, GosJson)> = Vec::with_capacity(pairs.len());
-        for (name, value) in pairs {
-            match members.last_mut() {
-                Some(last) if last.0.text() == name => last.1 = value,
-                _ => members.push((JsonKey::Owned(name), value)),
-            }
-        }
-        Self::Object(members)
-    }
-
-    /// The member `key` of an object.
-    fn member(&self, key: &str) -> Option<&GosJson> {
-        let Self::Object(members) = self else {
-            return None;
-        };
-        members
-            .binary_search_by(|(name, _)| name.text().as_ref().cmp(key))
-            .ok()
-            .map(|at| &members[at].1)
-    }
-
-    /// Element `index` of an array.
-    fn element(&self, index: usize) -> Option<&GosJson> {
-        match self {
-            Self::Array(items) => items.get(index),
-            Self::Object(_) => None,
-        }
-    }
-
-    fn len(&self) -> usize {
-        match self {
-            Self::Array(items) => items.len(),
-            Self::Object(members) => members.len(),
-        }
-    }
-
-    /// A second node with the same children, each read where it lies.
-    fn share(&self) -> Self {
-        match self {
-            Self::Array(items) => Self::Array(items.iter().map(GosJson::share).collect()),
-            Self::Object(members) => Self::Object(
-                members
-                    .iter()
-                    .map(|(name, value)| (name.share(), value.share()))
-                    .collect(),
-            ),
-        }
-    }
-
-    /// The node as a tree of its own.
-    fn to_value(&self) -> serde_json::Value {
-        match self {
-            Self::Array(items) => serde_json::Value::Array(
-                items
-                    .iter()
-                    .map(|item| item.json_ref().to_value())
-                    .collect(),
-            ),
-            Self::Object(members) => serde_json::Value::Object(
-                members
-                    .iter()
-                    .map(|(name, value)| (name.text().into_owned(), value.json_ref().to_value()))
-                    .collect(),
-            ),
-        }
-    }
-}
-
-/// A built node, and the tree it reads as for a read that wants one. The
-/// tree is made the first time such a read happens; walking the node's
-/// children, counting them, and rendering it never need it.
-struct BuiltNode {
-    node: JsonNode,
-    tree: std::sync::OnceLock<serde_json::Value>,
-}
-
-pub struct GosJson {
-    /// Owning shared reference to the tree or document. Kept alive for the
-    /// duration of the GosJson; cloning a GosJson only bumps this refcount
-    /// (not a deep copy).
-    tree: std::sync::Arc<JsonTree>,
-    /// View into a `JsonTree::Value`'s subtree, null for its root. Always
-    /// points to a sub-Value of `tree`'s root. Stable as long as `tree` is
-    /// alive.
-    view: SyncRawPtr<serde_json::Value>,
-    /// The node of a `JsonTree::Tape` this handle reads.
-    node: u32,
-    /// How many variables, fields, and elements hold this handle.
-    owners: std::sync::atomic::AtomicU32,
-}
-
-/// The owner count of a handle one place holds.
-const fn one_owner() -> std::sync::atomic::AtomicU32 {
-    std::sync::atomic::AtomicU32::new(1)
-}
-
-impl GosJson {
+impl JsonPlace {
     /// Wraps a fresh `serde_json::Value` as the root of its own
     /// tree. Allocates one `Arc<Value>` and one `Box<GosJson>`.
     pub(crate) fn into_raw(value: serde_json::Value) -> *mut GosJson {
-        json_box(GosJson {
-            tree: std::sync::Arc::new(JsonTree::Value(value)),
+        json_box(JsonPlace {
+            tree: TreeRef::new(JsonTree::Value(value)),
             view: SyncRawPtr::NULL,
             node: 0,
-            owners: one_owner(),
         })
     }
 
@@ -250,11 +102,10 @@ impl GosJson {
                     .expect("validated JSON must reparse"),
             )),
         };
-        json_box(GosJson {
-            tree: std::sync::Arc::new(tree),
+        json_box(JsonPlace {
+            tree: TreeRef::new(tree),
             view: SyncRawPtr::NULL,
             node: 0,
-            owners: one_owner(),
         })
     }
 
@@ -265,69 +116,49 @@ impl GosJson {
             JsonRef::Value(v) => (SyncRawPtr::new(std::ptr::from_ref(v).cast_mut()), 0),
             JsonRef::Tape(_, node) => (SyncRawPtr::NULL, node),
         };
-        json_box(GosJson {
-            tree: std::sync::Arc::clone(&self.tree),
+        json_box(JsonPlace {
+            tree: self.tree.clone(),
             view,
             node,
-            owners: one_owner(),
         })
+    }
+
+    /// Node `node` of the parsed document this handle reads.
+    fn at_node(&self, node: u32) -> JsonPlace {
+        Self::at(self.tree.clone(), node)
     }
 
     /// Wraps a built node as the root of its own tree.
     fn from_node(node: JsonNode) -> *mut GosJson {
-        json_box(GosJson {
-            tree: std::sync::Arc::new(JsonTree::Built(BuiltNode {
-                node,
-                tree: std::sync::OnceLock::new(),
-            })),
-            view: SyncRawPtr::NULL,
-            node: 0,
-            owners: one_owner(),
-        })
+        json_box(Self::of_node(node))
     }
 
     /// A second handle onto the value this one reads.
-    fn share(&self) -> GosJson {
-        GosJson {
-            tree: std::sync::Arc::clone(&self.tree),
+    fn share(&self) -> JsonPlace {
+        JsonPlace {
+            tree: self.tree.clone(),
             view: SyncRawPtr::new(self.view.as_const_ptr().cast_mut()),
             node: self.node,
-            owners: one_owner(),
         }
     }
 
     /// A handle of its own onto JSON `null`.
-    fn null() -> GosJson {
-        GosJson {
-            tree: std::sync::Arc::new(JsonTree::Value(serde_json::Value::Null)),
+    fn null() -> JsonPlace {
+        JsonPlace {
+            tree: TreeRef::new(JsonTree::Value(serde_json::Value::Null)),
             view: SyncRawPtr::NULL,
             node: 0,
-            owners: one_owner(),
         }
     }
 
     /// The built node this handle reads, when it reads one whole.
     fn built(&self) -> Option<&JsonNode> {
-        match &*self.tree {
-            JsonTree::Built(built) if self.view.is_null() => Some(&built.node),
-            _ => None,
-        }
+        built_node(&self.tree, &self.view)
     }
 
     /// The value this handle reads.
     fn json_ref(&self) -> JsonRef<'_> {
-        match &*self.tree {
-            JsonTree::Value(root) if self.view.is_null() => JsonRef::Value(root),
-            JsonTree::Built(built) if self.view.is_null() => {
-                JsonRef::Value(built.tree.get_or_init(|| built.node.to_value()))
-            }
-            JsonTree::Value(_) | JsonTree::Built(_) => {
-                // SAFETY: a non-null `view` points into the subtree of `tree`, or of the tree
-                // a built node reads as, which this handle keeps alive.
-                JsonRef::Value(unsafe { &*self.view.as_const_ptr() })
-            }
-            JsonTree::Tape(tape) => JsonRef::Tape(tape, self.node),
-        }
+        read_at(&self.tree, &self.view, self.node)
     }
 
     fn null_ptr() -> *mut GosJson {
@@ -335,41 +166,40 @@ impl GosJson {
     }
 }
 
-/// A JSON handle's operations for the walks over every container kind.
-pub(crate) const JSON_OPS: crate::c_abi::kind_ops::KindOps = crate::c_abi::kind_ops::KindOps {
-    // SAFETY: the walks pass a live JSON handle (`KindOps`).
-    clone: |handle| unsafe { json_clone_handle(handle.cast()).cast() },
-    // SAFETY: the walks pass a live JSON handle (`KindOps`).
-    free: |handle| unsafe { gos_rt_json_free(handle.cast()) },
-    mark_shared: None,
-};
-
-/// Boxes a JSON handle, or places it in the innermost open region, which
-/// drops it at its pop.
-fn json_box(handle: GosJson) -> *mut GosJson {
-    crate::c_abi::kind_ops::register(crate::c_abi::kind_ops::Kind::Json, JSON_OPS);
-    crate::c_abi::rc::region_alloc_handle(handle, finalize_region_json)
-        .unwrap_or_else(|handle| Box::into_raw(Box::new(handle)))
+/// The built node `tree` is, when `view` names no part of it.
+fn built_node<'a>(
+    tree: &'a JsonTree,
+    view: &SyncRawPtr<serde_json::Value>,
+) -> Option<&'a JsonNode> {
+    match tree {
+        JsonTree::Built(built) if view.is_null() => Some(&built.node),
+        _ => None,
+    }
 }
 
-/// Drops a JSON handle its region placed, giving back its share of the tree.
+/// The value `view` and `node` name in `tree`.
+fn read_at<'a>(tree: &'a JsonTree, view: &SyncRawPtr<serde_json::Value>, node: u32) -> JsonRef<'a> {
+    match tree {
+        JsonTree::Value(root) if view.is_null() => JsonRef::Value(root),
+        JsonTree::Built(built) if view.is_null() => {
+            JsonRef::Value(built.tree.get_or_init(|| built.node.to_value()))
+        }
+        JsonTree::Value(_) | JsonTree::Built(_) => {
+            // SAFETY: a non-null `view` points into the subtree of `tree`, or of the tree a
+            // built node reads as, which outlives `'a` with it.
+            JsonRef::Value(unsafe { &*view.as_const_ptr() })
+        }
+        JsonTree::Tape(tape) => JsonRef::Tape(tape, node),
+    }
+}
+
+/// The value the handle `p` reads, `None` for null.
 ///
 /// # Safety
-///
-/// `p` is a handle `json_box` placed in a region, finalized once, at its pop.
-unsafe fn finalize_region_json(p: *mut u8) {
-    // SAFETY: the handle is dropped once, in place; its region reclaims the storage.
-    unsafe { std::ptr::drop_in_place(p.cast::<GosJson>()) };
-}
-
+/// `p` is null or a JSON handle live for `'a`.
 pub(crate) unsafe fn json_borrow<'a>(p: *const GosJson) -> Option<JsonRef<'a>> {
-    if p.is_null() {
-        return None;
-    }
-    // SAFETY: `p` is non-null (checked above), and this `unsafe fn`'s caller passes a live JSON
-    // value.
-    let json = unsafe { &*p };
-    Some(json.json_ref())
+    // SAFETY: the caller's contract.
+    unsafe { json_handle(p) }.map(|json| json.json_ref())
 }
 
 /// The built node `p` reads whole, when it reads one: its children are
@@ -379,7 +209,7 @@ pub(crate) unsafe fn json_borrow<'a>(p: *const GosJson) -> Option<JsonRef<'a>> {
 /// `p` is null or a live JSON handle.
 unsafe fn json_built<'a>(p: *const GosJson) -> Option<&'a JsonNode> {
     // SAFETY: the caller's contract.
-    unsafe { json_handle(p) }.and_then(GosJson::built)
+    unsafe { json_handle(p) }.and_then(|json| json.built())
 }
 
 /// The `serde_json::Value` a `GosJson` handle reads, for sibling runtime
@@ -401,18 +231,6 @@ pub unsafe extern "C" fn gos_rt_json_eq(a: *const GosJson, b: *const GosJson) ->
         let null = serde_json::Value::Null;
         i64::from(a.as_deref().unwrap_or(&null) == b.as_deref().unwrap_or(&null))
     })
-}
-
-/// Resolves `p` and returns the GosJson struct itself so the
-/// caller can construct child handles via `Self::child`. Returns
-/// `None` only for null inputs.
-unsafe fn json_handle<'a>(p: *const GosJson) -> Option<&'a GosJson> {
-    if p.is_null() {
-        return None;
-    }
-    // SAFETY: `p` is non-null (checked above), and this `unsafe fn`'s caller passes a live JSON
-    // value.
-    Some(unsafe { &*p })
 }
 
 /// `json::parse(text) -> Result<json::Value, String>` runtime
@@ -472,7 +290,15 @@ pub unsafe extern "C" fn gos_rt_json_parse_with(text: *const c_char, duplicates:
         // The same validator the VM's parser is, so every tier accepts,
         // rejects, and describes a document alike.
         let duplicates = gossamer_core::json::DuplicateKeys::from_index(duplicates);
-        match gossamer_core::json::parse_to_tape(bytes, duplicates) {
+        // SAFETY: `text` is null or a live string body, as above.
+        let parsed = if unsafe { crate::c_abi::string::typed_str_known_utf8(text) } {
+            // SAFETY: the string's index records that its content was validated as UTF-8.
+            let source = unsafe { std::str::from_utf8_unchecked(bytes) };
+            gossamer_core::json::parse_str_to_tape(source, duplicates).map(|tape| (source, tape))
+        } else {
+            gossamer_core::json::parse_to_tape(bytes, duplicates)
+        };
+        match parsed {
             // Every reading of a tape takes the last of equal keys, so a
             // document that repeats one and keeps the first is read as a tree.
             Ok((text, tape))
@@ -481,7 +307,7 @@ pub unsafe extern "C" fn gos_rt_json_parse_with(text: *const c_char, duplicates:
             {
                 let value = gossamer_core::json::parse_with(text, duplicates).map(serde_from_core);
                 match value {
-                    Ok(value) => gos_rt_result_new(0, GosJson::into_raw(value) as i64),
+                    Ok(value) => gos_rt_result_new(0, JsonPlace::into_raw(value) as i64),
                     Err(error) => {
                         let message = error.to_string();
                         let err = crate::c_abi::errors::error_new_from_bytes(message.as_bytes());
@@ -490,7 +316,7 @@ pub unsafe extern "C" fn gos_rt_json_parse_with(text: *const c_char, duplicates:
                 }
             }
             Ok((text, tape)) => {
-                let ptr = GosJson::parsed(text, tape);
+                let ptr = JsonPlace::parsed(text, tape);
                 gos_rt_result_new(0, ptr as i64)
             }
             Err(error) => {
@@ -507,45 +333,8 @@ pub unsafe extern "C" fn gos_rt_json_parse_with(text: *const c_char, duplicates:
 /// Emitted by the drop pass for provably single-owner JSON locals.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gos_rt_json_free(j: *mut GosJson) {
-    // A handle in region storage is dropped by its region's pop.
-    if j.is_null() || crate::c_abi::rc::in_region_arena(j.cast()) {
-        return;
-    }
-    // SAFETY: `j` is non-null (checked above), a live handle the caller has counted.
-    let owners = unsafe { &(*j).owners };
-    // The caller's reference is the only one when the count is 1, and a new
-    // one can only be made from an existing one, so nothing can add to the
-    // count now and the atomic decrement is not needed.
-    if owners.load(std::sync::atomic::Ordering::Acquire) != 1 {
-        if owners.fetch_sub(1, std::sync::atomic::Ordering::Release) != 1 {
-            return;
-        }
-        std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
-    }
-    // SAFETY: this was the last reference to `j`, a handle a constructor boxed.
-    drop(unsafe { Box::from_raw(j) });
-}
-
-/// Adds a reference to the handle `j`. [`gos_rt_json_free`] releases it.
-/// Null-safe.
-///
-/// # Safety
-/// `j` is null or a live JSON handle.
-pub(crate) unsafe fn json_retain(j: *const GosJson) {
-    // A handle in region storage is dropped by its region's pop.
-    if !j.is_null() && !crate::c_abi::rc::in_region_arena(j.cast_mut().cast()) {
-        // SAFETY: `j` is non-null (checked above) and live (the caller's contract).
-        unsafe { &(*j).owners }.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    }
-}
-
-/// Whether another place uses the live handle `j`.
-///
-/// # Safety
-/// `j` is a live JSON handle outside a region.
-unsafe fn json_has_other_owners(j: *const GosJson) -> bool {
-    // SAFETY: the caller's contract.
-    unsafe { &(*j).owners }.load(std::sync::atomic::Ordering::Acquire) > 1
+    // SAFETY: `j` is null or a live handle whose reference the caller gives up (C-ABI contract).
+    unsafe { json_free(j) };
 }
 
 /// `carrier`, with the `json::Value` its `Some` / `Ok` arm holds replaced by a
@@ -563,43 +352,6 @@ pub unsafe extern "C" fn gos_rt_json_own_payload(carrier: i128) -> i128 {
     gos_rt_result_new(0, own as i64)
 }
 
-/// Takes the handle a builder box holds, consuming the box: the child of a
-/// built node, read where it lies.
-///
-/// # Safety
-/// `p` is null or a builder box the caller hands over.
-unsafe fn take_json_handle(p: *mut GosJson) -> GosJson {
-    if p.is_null() {
-        return GosJson::null();
-    }
-    if crate::c_abi::rc::in_region_arena(p.cast()) {
-        // Its region drops the handle at pop; the value is shared, not moved.
-        // SAFETY: `p` is a live handle in region storage.
-        return unsafe { &*p }.share();
-    }
-    // SAFETY: `p` is non-null and outside a region (checked above).
-    if unsafe { json_has_other_owners(p) } {
-        // SAFETY: `p` is live, and the caller passes the reference released here.
-        return unsafe {
-            let value = (*p).share();
-            gos_rt_json_free(p);
-            value
-        };
-    }
-    // SAFETY: `p` is non-null (checked above), a builder box this `unsafe fn`'s caller hands
-    // over.
-    *unsafe { Box::from_raw(p) }
-}
-
-/// A handle of its own onto the value `p` reads, `null` for none.
-///
-/// # Safety
-/// `p` is null or a live JSON handle.
-unsafe fn share_json_handle(p: *const GosJson) -> GosJson {
-    // SAFETY: the caller's contract.
-    unsafe { json_handle(p) }.map_or_else(GosJson::null, GosJson::share)
-}
-
 /// `json::Value::Array` over a builder vector whose element boxes it consumes.
 ///
 /// The borrowing form copies every child into the array and leaves the boxes
@@ -609,7 +361,7 @@ unsafe fn share_json_handle(p: *const GosJson) -> GosJson {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gos_rt_json_value_array_owned(vec: *mut GosVec) -> *mut GosJson {
     ffi_entry!({
-        let mut out: Vec<GosJson> = Vec::new();
+        let mut out: Vec<JsonPlace> = Vec::new();
         if !vec.is_null() {
             // SAFETY: `vec` is non-null (checked above) and live for the call (C-ABI contract).
             let header = unsafe { &*vec };
@@ -631,7 +383,7 @@ pub unsafe extern "C" fn gos_rt_json_value_array_owned(vec: *mut GosVec) -> *mut
         // SAFETY: `vec` is this shim's argument, consumed here with the boxes already taken, or
         // null, which `gos_rt_vec_free` accepts.
         unsafe { crate::c_abi::gos_rt_vec_free(vec) };
-        GosJson::from_node(JsonNode::Array(out))
+        JsonPlace::from_node(JsonNode::Array(Items::Places(out)))
     })
 }
 
@@ -668,7 +420,7 @@ pub unsafe extern "C" fn gos_rt_json_value_object_owned_keyed(
     key_kind: i64,
 ) -> *mut GosJson {
     ffi_entry!({
-        let mut out: Vec<(String, GosJson)> = Vec::new();
+        let mut out: Vec<(String, JsonPlace)> = Vec::new();
         if !vec.is_null() {
             // SAFETY: `vec` is non-null (checked above) and live for the call (C-ABI contract).
             let header = unsafe { &*vec };
@@ -694,29 +446,8 @@ pub unsafe extern "C" fn gos_rt_json_value_object_owned_keyed(
         // SAFETY: `vec` is this shim's argument, consumed here with the boxes already taken, or
         // null, which `gos_rt_vec_free` accepts.
         unsafe { crate::c_abi::gos_rt_vec_free(vec) };
-        GosJson::from_node(JsonNode::object(out))
+        JsonPlace::from_node(JsonNode::object(out))
     })
-}
-
-/// The handle `p` with one more owner, or a new handle onto the same value
-/// while an `arena` region is open or when `p` was made in one: a region frees
-/// its handles at its end, so none can be shared.
-///
-/// # Safety
-/// `p` is null or a live JSON handle.
-pub(crate) unsafe fn json_clone_handle(p: *const GosJson) -> *mut GosJson {
-    if p.is_null() {
-        return std::ptr::null_mut();
-    }
-    if crate::c_abi::rc::region_depth() == 0
-        && !crate::c_abi::rc::in_region_arena(p.cast_mut().cast())
-    {
-        // SAFETY: `p` is a live handle (the caller's contract).
-        unsafe { json_retain(p) };
-        return p.cast_mut();
-    }
-    // SAFETY: `p` is non-null (checked above) and live (the caller's contract).
-    json_box(unsafe { &*p }.share())
 }
 
 /// Returns an independently owned handle onto the same JSON document.
@@ -839,16 +570,27 @@ fn first_escape_candidate(bytes: &[u8]) -> Option<usize> {
 
 /// Appends the decimal digits of `n`.
 fn push_u64(out: &mut Vec<u8>, mut n: u64) {
+    /// `00` to `99`.
+    const PAIRS: [[u8; 2]; 100] = {
+        let mut pairs = [[0; 2]; 100];
+        let mut i = 0;
+        while i < 100 {
+            pairs[i] = [b'0' + (i / 10) as u8, b'0' + (i % 10) as u8];
+            i += 1;
+        }
+        pairs
+    };
     // `u64::MAX` has 20 digits.
     let mut digits = [0u8; 20];
     let mut at = digits.len();
-    loop {
+    while n >= 10 {
+        at -= 2;
+        digits[at..at + 2].copy_from_slice(&PAIRS[(n % 100) as usize]);
+        n /= 100;
+    }
+    if n > 0 || at == digits.len() {
         at -= 1;
-        digits[at] = b'0' + (n % 10) as u8;
-        n /= 10;
-        if n == 0 {
-            break;
-        }
+        digits[at] = b'0' + n as u8;
     }
     out.extend_from_slice(&digits[at..]);
 }
@@ -1077,8 +819,23 @@ fn render_json_direct_bytes(value: &serde_json::Value, pretty: bool) -> Vec<u8> 
 /// Renders a document in the language's one JSON form - keys in order,
 /// numbers and strings as `json::encode` writes them - whatever text it was
 /// parsed from, so every tier renders a parsed document identically.
-fn render_json_handle(json: &GosJson, pretty: bool) -> *mut c_char {
-    alloc_cstring(&render_json_bytes(json, pretty))
+fn render_json_handle(json: &JsonPlace, pretty: bool) -> *mut c_char {
+    use crate::c_abi::string::{BODY_PREFIX_BYTES, prefixed_block_len, utf8_string_from_prefixed};
+    if pretty {
+        return alloc_cstring(&render_json_bytes(json, true));
+    }
+    // The text is written where the string will hold it. A rendering is about
+    // as long as the document it came from.
+    let document = match &*json.tree {
+        JsonTree::Tape(doc) => doc.span(json.node).len(),
+        JsonTree::Built(built) => built.node.document_len(),
+        JsonTree::Value(_) => 0,
+    };
+    let mut out = Vec::with_capacity(prefixed_block_len(document.max(256)));
+    out.resize(BODY_PREFIX_BYTES, 0);
+    render_handle_compact(json, &mut out);
+    // SAFETY: every renderer writes JSON text, which is UTF-8.
+    unsafe { utf8_string_from_prefixed(out) }
 }
 
 /// The JSON text of the value `j` names, for a typed decode of it: a value
@@ -1095,12 +852,22 @@ pub(crate) unsafe fn json_value_text(j: *const GosJson) -> String {
     };
     match json.json_ref().source_text() {
         Some(text) => text.to_owned(),
-        None => String::from_utf8_lossy(&render_json_bytes(json, false)).into_owned(),
+        None => String::from_utf8_lossy(&render_json_bytes(&json, false)).into_owned(),
     }
 }
 
+/// The compact rendering of the value the handle `j` names, `null` for none.
+///
+/// # Safety
+/// `j` is null or a live JSON handle.
+pub(crate) unsafe fn json_text_bytes(j: *const GosJson) -> Vec<u8> {
+    // SAFETY: the caller's contract.
+    unsafe { json_handle(j) }
+        .map_or_else(|| b"null".to_vec(), |json| render_json_bytes(&json, false))
+}
+
 /// The bytes [`render_json_handle`] makes its string of.
-pub(crate) fn render_json_bytes(json: &GosJson, pretty: bool) -> Vec<u8> {
+pub(crate) fn render_json_bytes(json: &JsonPlace, pretty: bool) -> Vec<u8> {
     if !pretty && json.built().is_some() {
         let mut out = Vec::with_capacity(4096);
         render_handle_compact(json, &mut out);
@@ -1111,31 +878,37 @@ pub(crate) fn render_json_bytes(json: &GosJson, pretty: bool) -> Vec<u8> {
 
 /// Appends the compact rendering of the value `json` reads: a built node
 /// renders its children where they lie, in the form its tree would take.
-fn render_handle_compact(json: &GosJson, out: &mut Vec<u8>) {
+fn render_handle_compact(json: &JsonPlace, out: &mut Vec<u8>) {
     match json.built() {
         Some(JsonNode::Array(items)) => {
             out.push(b'[');
-            for (at, item) in items.iter().enumerate() {
-                if at > 0 {
+            let mut first = true;
+            items.each(|item| {
+                if !std::mem::take(&mut first) {
                     out.push(b',');
                 }
                 render_handle_compact(item, out);
-            }
+            });
             out.push(b']');
         }
         Some(JsonNode::Object(members)) => {
             out.push(b'{');
-            for (at, (name, value)) in members.iter().enumerate() {
-                if at > 0 {
+            let mut first = true;
+            members.each(|name, value| {
+                if !std::mem::take(&mut first) {
                     out.push(b',');
                 }
-                match name {
-                    JsonKey::Owned(name) => render_string_compact(name, out),
-                    JsonKey::Parsed(key) => render_handle_compact(key, out),
-                }
+                name.with_text(|text| crate::c_abi::json_escape::append_quoted(out, b"", text));
                 out.push(b':');
-                render_handle_compact(value, out);
-            }
+                match value {
+                    Lying::Place(value) => render_handle_compact(value, out),
+                    Lying::Node(tree, node) => {
+                        if let JsonTree::Tape(doc) = &**tree {
+                            render_ref_compact(JsonRef::Tape(doc, node), out);
+                        }
+                    }
+                }
+            });
             out.push(b'}');
         }
         None => render_ref_compact(json.json_ref(), out),
@@ -1144,11 +917,7 @@ fn render_handle_compact(json: &GosJson, out: &mut Vec<u8>) {
 
 /// Appends `text` as a JSON string, escaped as a tree's rendering escapes it.
 fn render_string_compact(text: &str, out: &mut Vec<u8>) {
-    use serde::Serialize as _;
-    let mut serializer =
-        serde_json::Serializer::with_formatter(HtmlSafeVec(out), LanguageFloatsCompact);
-    // Writing to a vector cannot fail.
-    let _ = text.serialize(&mut serializer);
+    crate::c_abi::json_escape::append_quoted(out, b"", text.as_bytes());
 }
 
 /// Appends the compact rendering of one value that is not a built node.
@@ -1204,11 +973,11 @@ fn render_ref_bytes(value: JsonRef<'_>, pretty: bool) -> Vec<u8> {
 /// know.
 fn render_tape_compact(doc: &super::json_ref::ParsedTape, index: u32, out: &mut Vec<u8>) -> bool {
     use gossamer_core::json::TapeKind;
+    // A string with no escape holds nothing JSON escapes, so the writer finds
+    // only what an HTML-safe rendering replaces.
     let quoted = |index: u32, out: &mut Vec<u8>| {
         let span = doc.span(index).as_bytes();
-        out.push(b'"');
-        write_html_safe(&span[1..span.len() - 1], |part| out.extend_from_slice(part));
-        out.push(b'"');
+        crate::c_abi::json_escape::append_quoted(out, b"", &span[1..span.len() - 1]);
     };
     match doc.node(index).kind() {
         TapeKind::Null => out.extend_from_slice(b"null"),
@@ -1236,7 +1005,7 @@ fn render_tape_compact(doc: &super::json_ref::ParsedTape, index: u32, out: &mut 
         }
         TapeKind::Object => {
             out.push(b'{');
-            for (at, &key) in doc.members(index).iter().enumerate() {
+            for (at, &key) in doc.sorted_members(index).iter().enumerate() {
                 if at > 0 {
                     out.push(b',');
                 }
@@ -1263,7 +1032,7 @@ pub(crate) fn json_raw_handle(text: &str) -> *mut GosJson {
     // within every limit the document was.
     let (text, tape) = gossamer_core::json::validate_to_tape(text.as_bytes())
         .expect("validated JSON must validate again");
-    GosJson::parsed(text, tape)
+    JsonPlace::parsed(text, tape)
 }
 
 /// Renders validated JSON `text` in the form serializing its
@@ -1500,7 +1269,7 @@ pub unsafe extern "C" fn gos_rt_json_render(j: *const GosJson) -> *mut c_char {
         let Some(json) = (unsafe { json_handle(j) }) else {
             return alloc_cstring(b"");
         };
-        render_json_handle(json, false)
+        render_json_handle(&json, false)
     })
 }
 
@@ -1515,7 +1284,7 @@ pub unsafe extern "C" fn gos_rt_json_render_pretty(j: *const GosJson) -> *mut c_
         let Some(json) = (unsafe { json_handle(j) }) else {
             return alloc_cstring(b"");
         };
-        render_json_handle(json, true)
+        render_json_handle(&json, true)
     })
 }
 
@@ -1572,7 +1341,7 @@ pub unsafe extern "C" fn gos_rt_json_get(j: *const GosJson, key: *const c_char) 
         // SAFETY: `j` is this shim's argument, live for the call (C-ABI contract) or null, which
         // `json_handle` accepts.
         let Some(parent) = (unsafe { json_handle(j) }) else {
-            return GosJson::null_ptr();
+            return JsonPlace::null_ptr();
         };
         let key_bytes: &[u8] = if key.is_null() {
             b""
@@ -1581,16 +1350,16 @@ pub unsafe extern "C" fn gos_rt_json_get(j: *const GosJson, key: *const c_char) 
             unsafe { crate::c_abi::gos_str_arg_bytes(key) }
         };
         let Ok(key_str) = std::str::from_utf8(key_bytes) else {
-            return GosJson::null_ptr();
+            return JsonPlace::null_ptr();
         };
         if let Some(node) = parent.built() {
             return node
                 .member(key_str)
-                .map_or_else(GosJson::null_ptr, |child| json_box(child.share()));
+                .map_or_else(JsonPlace::null_ptr, json_box);
         }
         match parent.json_ref().get(key_str) {
             Some(child) => parent.child(child),
-            None => GosJson::null_ptr(),
+            None => JsonPlace::null_ptr(),
         }
     })
 }
@@ -1603,19 +1372,19 @@ pub unsafe extern "C" fn gos_rt_json_at(j: *const GosJson, idx: i64) -> *mut Gos
         // SAFETY: `j` is this shim's argument, live for the call (C-ABI contract) or null, which
         // `json_handle` accepts.
         let Some(parent) = (unsafe { json_handle(j) }) else {
-            return GosJson::null_ptr();
+            return JsonPlace::null_ptr();
         };
         if idx < 0 {
-            return GosJson::null_ptr();
+            return JsonPlace::null_ptr();
         }
         if let Some(node) = parent.built() {
             return node
                 .element(idx as usize)
-                .map_or_else(GosJson::null_ptr, |child| json_box(child.share()));
+                .map_or_else(JsonPlace::null_ptr, json_box);
         }
         match parent.json_ref().at(idx as usize) {
             Some(child) => parent.child(child),
-            None => GosJson::null_ptr(),
+            None => JsonPlace::null_ptr(),
         }
     })
 }
@@ -1634,7 +1403,7 @@ pub unsafe extern "C" fn gos_rt_json_at_opt(j: *const GosJson, idx: i64) -> i128
         if let Some(node) = parent.built() {
             let element = usize::try_from(idx).ok().and_then(|idx| node.element(idx));
             return match element {
-                Some(child) => gos_rt_result_new(0, json_box(child.share()) as i64),
+                Some(child) => gos_rt_result_new(0, json_box(child) as i64),
                 None => gos_rt_result_new(1, 0),
             };
         }
@@ -1656,16 +1425,27 @@ pub unsafe extern "C" fn gos_rt_json_len_opt(j: *const GosJson) -> i128 {
     ffi_entry!({
         // SAFETY: `j` is this shim's argument, live for the call (C-ABI contract) or null, which
         // `json_borrow` accepts.
-        // SAFETY: as above.
-        if let Some(node) = unsafe { json_built(j) } {
-            return gos_rt_result_new(0, i64::try_from(node.len()).unwrap_or(i64::MAX));
-        }
-        // SAFETY: as above.
-        match unsafe { json_borrow(j) } {
-            Some(v) if v.is_array() || v.keys().is_some() => {
-                gos_rt_result_new(0, i64::try_from(v.len()).unwrap_or(i64::MAX))
+        let Some(json) = (unsafe { json_handle(j) }) else {
+            return gos_rt_result_new(1, 0);
+        };
+        let len = match json.tree() {
+            JsonTree::Tape(doc) => match doc.node(json.node).kind() {
+                gossamer_core::json::TapeKind::Array => Some(doc.tape().count(json.node) as usize),
+                gossamer_core::json::TapeKind::Object => Some(doc.member_count(json.node)),
+                _ => None,
+            },
+            _ => {
+                if let Some(node) = json.built() {
+                    Some(node.len())
+                } else {
+                    let value = json.json_ref();
+                    (value.is_array() || value.is_object()).then(|| value.len())
+                }
             }
-            _ => gos_rt_result_new(1, 0),
+        };
+        match len {
+            Some(len) => gos_rt_result_new(0, i64::try_from(len).unwrap_or(i64::MAX)),
+            None => gos_rt_result_new(1, 0),
         }
     })
 }
@@ -1903,12 +1683,23 @@ pub unsafe extern "C" fn gos_rt_json_get_opt(j: *const GosJson, key: *const c_ch
             // SAFETY: `key` is a String argument from compiled code, null or a live string body for the whole call.
             unsafe { crate::c_abi::gos_str_arg_bytes(key) }
         };
+        if let JsonTree::Tape(doc) = parent.tree() {
+            // A key is looked up by its bytes, which no document holds unless
+            // they are UTF-8.
+            let member = (doc.node(parent.node).kind() == gossamer_core::json::TapeKind::Object)
+                .then(|| doc.member_named(parent.node, key_bytes))
+                .flatten();
+            return match member {
+                Some(child) => gos_rt_result_new(0, json_box(parent.at_node(child)) as i64),
+                None => gos_rt_result_new(1, 0),
+            };
+        }
         let Ok(key_str) = std::str::from_utf8(key_bytes) else {
             return gos_rt_result_new(1, 0);
         };
         if let Some(node) = parent.built() {
             return match node.member(key_str) {
-                Some(child) => gos_rt_result_new(0, json_box(child.share()) as i64),
+                Some(child) => gos_rt_result_new(0, json_box(child) as i64),
                 None => gos_rt_result_new(1, 0),
             };
         }
@@ -1956,13 +1747,36 @@ pub unsafe extern "C" fn gos_rt_json_keys_opt(j: *const GosJson) -> i128 {
     ffi_entry!({
         // SAFETY: `j` is this shim's argument, live for the call (C-ABI contract) or null, which
         // `json_borrow` accepts.
+        if let Some(JsonRef::Tape(doc, index)) = unsafe { json_borrow(j) } {
+            if doc.node(index).kind() != gossamer_core::json::TapeKind::Object {
+                return gos_rt_result_new(1, 0);
+            }
+            let members = doc.sorted_members(index);
+            let vec_ptr = crate::c_abi::vec::gos_rt_vec_with_capacity_typed(
+                8,
+                members.len().min(i64::MAX as usize) as i64,
+                crate::c_abi::vec::vec_elem_kind::STRING,
+            );
+            for &key in members.iter() {
+                let cs = match doc.plain_bytes(key) {
+                    Some(name) => alloc_cstring(name),
+                    None => alloc_cstring(doc.string(key).as_bytes()),
+                } as i64;
+                // SAFETY: `vec_ptr` is the fresh key vector made above, or null, which
+                // `gos_rt_vec_push` accepts, and `cs` is one 8-byte element.
+                unsafe {
+                    gos_rt_vec_push(vec_ptr, std::ptr::addr_of!(cs).cast::<u8>());
+                }
+            }
+            return gos_rt_result_new(0, vec_ptr as i64);
+        }
+        // SAFETY: as above.
         let keys = match unsafe { json_built(j) } {
-            Some(JsonNode::Object(members)) => Some(
-                members
-                    .iter()
-                    .map(|(name, _)| name.text())
-                    .collect::<Vec<_>>(),
-            ),
+            Some(JsonNode::Object(members)) => {
+                let mut names = Vec::with_capacity(members.len());
+                members.each(|name, _| names.push(Cow::Owned(name.to_text())));
+                Some(names)
+            }
             Some(JsonNode::Array(_)) => None,
             // SAFETY: as above.
             None => match unsafe { json_borrow(j) } {
@@ -2001,6 +1815,92 @@ pub unsafe extern "C" fn gos_rt_json_keys_opt(j: *const GosJson) -> i128 {
     })
 }
 
+/// The member count of the object `j` names when
+/// [`gos_rt_json_entries_into`] can list it, and -1 otherwise: for any other
+/// value, and while an `arena` region is open, whose strings and handles are
+/// the region's.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gos_rt_json_member_count(j: *const GosJson) -> i64 {
+    ffi_entry!({
+        if crate::c_abi::rc::region_depth() != 0 {
+            return -1;
+        }
+        // SAFETY: `j` is this shim's argument, live for the call (C-ABI contract) or null, which
+        // `json_handle` accepts.
+        let Some(json) = (unsafe { json_handle(j) }) else {
+            return -1;
+        };
+        let count = match (json.built(), json.json_ref()) {
+            (Some(node @ JsonNode::Object(_)), _) => node.len(),
+            (None, value) if value.is_object() => value.len(),
+            _ => return -1,
+        };
+        i64::try_from(count).unwrap_or(-1)
+    })
+}
+
+/// Fills `list`, an empty `Vec<(String, json::Value)>`, with the members of
+/// the object `j` names in key order, and returns how many it holds. The list
+/// owns each key and value.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gos_rt_json_entries_into(j: *const GosJson, list: *mut GosVec) -> i64 {
+    ffi_entry!({
+        // SAFETY: `j` and `list` are this shim's arguments, live for the call (C-ABI contract)
+        // or null.
+        let (Some(json), Some(header)) = (unsafe { (json_handle(j), list.as_mut()) }) else {
+            return 0;
+        };
+        let mut push = |name: *mut c_char, value: *mut GosJson| {
+            let pair = [
+                name.expose_provenance() as u64,
+                value.expose_provenance() as u64,
+            ];
+            let at = header.len.max(0) as usize;
+            if header.len < header.cap && !header.ptr.is_null() && header.elem_bytes == 16 {
+                // SAFETY: element `at` is below the capacity, and an element is two words.
+                unsafe {
+                    let slot = header.ptr.as_ptr().add(at * 16).cast::<[u64; 2]>();
+                    slot.write_unaligned(pair);
+                }
+                header.len += 1;
+            } else {
+                // SAFETY: the push copies one 16-byte element and adds the references the list
+                // holds, so the ones made here are given back.
+                unsafe {
+                    gos_rt_vec_push(header, pair.as_ptr().cast());
+                    crate::c_abi::string::gos_rt_str_free(name);
+                    json_free(value);
+                }
+            }
+        };
+        if let (None, JsonTree::Tape(doc)) = (json.built(), json.tree()) {
+            let members = doc.sorted_members(json.node);
+            let run = HandleRun::new(&json.tree, doc.tape().nodes.len(), members.len());
+            for &key in members.iter() {
+                let name = match doc.plain_bytes(key) {
+                    Some(name) => alloc_cstring(name),
+                    None => alloc_cstring(doc.string(key).as_bytes()),
+                };
+                let value = match &run {
+                    Some(run) => run.handle(key + 1),
+                    None => json_box(json.at_node(key + 1)),
+                };
+                push(name, value);
+            }
+        } else if let Some(JsonNode::Object(members)) = json.built() {
+            members.each(|name, value| push(name.with_text(alloc_cstring), value.handle()));
+        } else {
+            let value = json.json_ref();
+            for name in value.keys().unwrap_or_default() {
+                if let Some(member) = value.get(&name) {
+                    push(alloc_cstring(name.as_bytes()), json.child(member));
+                }
+            }
+        }
+        header.len
+    })
+}
+
 /// `json::as_array(value) -> Option<[json::Value]>`. Returns
 /// `Some(vec)` of element-pointers for an array node, `None`
 /// otherwise. Each element is materialised as a fresh `GosJson*`
@@ -2013,52 +1913,36 @@ pub unsafe extern "C" fn gos_rt_json_as_array_opt(j: *const GosJson) -> i128 {
         let Some(parent) = (unsafe { json_handle(j) }) else {
             return gos_rt_result_new(1, 0);
         };
-        if let Some(node) = parent.built() {
-            let JsonNode::Array(items) = node else {
-                return gos_rt_result_new(1, 0);
-            };
-            let vec_ptr = crate::c_abi::vec::gos_rt_vec_with_capacity_typed(
-                8,
-                items.len().min(i64::MAX as usize) as i64,
-                crate::c_abi::vec::vec_elem_kind::JSON,
-            );
-            for item in items {
-                let elem = json_box(item.share()) as i64;
-                // SAFETY: `vec_ptr` is the fresh element vector made above, or null, which
-                // `gos_rt_vec_push` accepts, and `elem` is one 8-byte element.
-                unsafe {
-                    gos_rt_vec_push(vec_ptr, std::ptr::addr_of!(elem).cast::<u8>());
+        let list = match (parent.built(), parent.tree()) {
+            (Some(JsonNode::Array(Items::Words(words))), _) if words.fit_a_list() => {
+                handle_list(words.len(), words.handles())
+            }
+            (Some(JsonNode::Array(items)), _) => {
+                let mut handles = Vec::with_capacity(items.len());
+                items.each(|item| handles.push(json_box(item.share())));
+                handle_list(handles.len(), handles.into_iter())
+            }
+            (Some(JsonNode::Object(_)), _) => return gos_rt_result_new(1, 0),
+            (None, JsonTree::Tape(doc)) => {
+                if doc.node(parent.node).kind() != gossamer_core::json::TapeKind::Array {
+                    return gos_rt_result_new(1, 0);
+                }
+                let count = doc.tape().count(parent.node) as usize;
+                let nodes = doc.children(parent.node);
+                match HandleRun::new(&parent.tree, doc.tape().nodes.len(), count) {
+                    Some(run) => handle_list(count, nodes.map(|node| run.handle(node))),
+                    None => handle_list(count, nodes.map(|node| json_box(parent.at_node(node)))),
                 }
             }
-            return gos_rt_result_new(0, vec_ptr as i64);
-        }
-        match parent.json_ref().items() {
-            Some(items) => {
-                // Each returned child handle needs one pointer slot. Reserve
-                // once from the source array's exact length instead of
-                // growing through every capacity tier.
-                let vec_ptr = {
-                    crate::c_abi::vec::gos_rt_vec_with_capacity_typed(
-                        8,
-                        items.len().min(i64::MAX as usize) as i64,
-                        crate::c_abi::vec::vec_elem_kind::JSON,
-                    )
-                };
-                for item in items {
-                    // Each element shares the parent's `Arc<Value>`
-                    // tree - no deep clone, no per-element leak of a
-                    // freshly-boxed Value.
-                    let elem = parent.child(item) as i64;
-                    // SAFETY: `vec_ptr` is the fresh element vector made above, or null, which
-                    // `gos_rt_vec_push` accepts, and `elem` is one 8-byte element.
-                    unsafe {
-                        gos_rt_vec_push(vec_ptr, std::ptr::addr_of!(elem).cast::<u8>());
-                    }
-                }
-                gos_rt_result_new(0, vec_ptr as i64)
-            }
-            None => gos_rt_result_new(1, 0),
-        }
+            (None, _) => match parent.json_ref().items() {
+                Some(items) => handle_list(
+                    items.len(),
+                    items.into_iter().map(|item| parent.child(item)),
+                ),
+                None => return gos_rt_result_new(1, 0),
+            },
+        };
+        gos_rt_result_new(0, list as i64)
     })
 }
 
@@ -2072,21 +1956,21 @@ pub unsafe extern "C" fn gos_rt_json_value_string(s: *const c_char) -> *mut GosJ
             // SAFETY: `s` is a String argument from compiled code, null or a live string body for the whole call.
             unsafe { crate::c_abi::gos_str_arg_string(s) }
         };
-        GosJson::into_raw(serde_json::Value::String(text))
+        JsonPlace::into_raw(serde_json::Value::String(text))
     })
 }
 
 /// `json::Value::Int(n)` constructor.
 #[unsafe(no_mangle)]
 pub extern "C" fn gos_rt_json_value_int(n: i64) -> *mut GosJson {
-    ffi_entry!({ GosJson::into_raw(serde_json::Value::Number(n.into())) })
+    ffi_entry!({ JsonPlace::into_raw(serde_json::Value::Number(n.into())) })
 }
 
 /// `json::Value` integer constructor for a word declared `u64` / `usize`,
 /// which reads as unsigned.
 #[unsafe(no_mangle)]
 pub extern "C" fn gos_rt_json_value_uint(n: i64) -> *mut GosJson {
-    ffi_entry!({ GosJson::into_raw(serde_json::Value::Number((n as u64).into())) })
+    ffi_entry!({ JsonPlace::into_raw(serde_json::Value::Number((n as u64).into())) })
 }
 
 /// The `json::Value` of a 128-bit integer's `bits`: a number when it fits
@@ -2114,7 +1998,7 @@ fn wide_json_value(bits: u128, unsigned: bool) -> serde_json::Value {
 pub extern "C" fn gos_rt_json_value_i128(low: i64, high: i64) -> *mut GosJson {
     ffi_entry!({
         let bits = super::concat::wide_from_words(low.cast_unsigned(), high.cast_unsigned());
-        GosJson::into_raw(wide_json_value(bits, false))
+        JsonPlace::into_raw(wide_json_value(bits, false))
     })
 }
 
@@ -2123,14 +2007,14 @@ pub extern "C" fn gos_rt_json_value_i128(low: i64, high: i64) -> *mut GosJson {
 pub extern "C" fn gos_rt_json_value_u128(low: i64, high: i64) -> *mut GosJson {
     ffi_entry!({
         let bits = super::concat::wide_from_words(low.cast_unsigned(), high.cast_unsigned());
-        GosJson::into_raw(wide_json_value(bits, true))
+        JsonPlace::into_raw(wide_json_value(bits, true))
     })
 }
 
 /// `json::Value::Bool(b)` constructor.
 #[unsafe(no_mangle)]
 pub extern "C" fn gos_rt_json_value_bool(b: i32) -> *mut GosJson {
-    ffi_entry!({ GosJson::into_raw(serde_json::Value::Bool(b != 0)) })
+    ffi_entry!({ JsonPlace::into_raw(serde_json::Value::Bool(b != 0)) })
 }
 
 /// `json::Value::Float(x)` constructor used by `json::render` on
@@ -2141,7 +2025,7 @@ pub extern "C" fn gos_rt_json_value_float(x: f64) -> *mut GosJson {
         // JSON has no NaN or infinity, so such a float is `null`.
         let value = serde_json::Number::from_f64(x)
             .map_or(serde_json::Value::Null, serde_json::Value::Number);
-        GosJson::into_raw(value)
+        JsonPlace::into_raw(value)
     })
 }
 
@@ -2155,7 +2039,7 @@ pub unsafe extern "C" fn gos_rt_json_value_float32(x: f64) -> *mut GosJson {
 /// `json::Value::Null` constructor.
 #[unsafe(no_mangle)]
 pub extern "C" fn gos_rt_json_value_null() -> *mut GosJson {
-    ffi_entry!({ GosJson::null_ptr() })
+    ffi_entry!({ JsonPlace::null_ptr() })
 }
 
 /// `json::Value::Array(vec)` constructor. Takes a `*mut GosVec` of
@@ -2167,16 +2051,19 @@ pub unsafe extern "C" fn gos_rt_json_value_array(vec: *const GosVec) -> *mut Gos
         // SAFETY: `vec` is this shim's argument, null or a live `Vec<json::Value>` (C-ABI
         // contract).
         let items = unsafe { crate::c_abi::vec::VecView::of(vec) };
-        let out: Vec<GosJson> = items.map_or_else(Vec::new, |items| {
-            (0..items.len())
-                .map(|i| {
-                    // SAFETY: each element of a `Vec<json::Value>` is a live handle or null
-                    // (C-ABI contract), which `share_json_handle` accepts.
-                    unsafe { share_json_handle(items.pointer_at::<GosJson>(i)) }
-                })
-                .collect()
+        let items = items.map_or(Items::Places(Vec::new()), |items| {
+            let words = items
+                .words()
+                .map(|word| std::ptr::with_exposed_provenance::<GosJson>(word as usize));
+            // SAFETY: each element of a `Vec<json::Value>` is a live handle or null (C-ABI
+            // contract).
+            match unsafe { HandleWords::sharing(words.clone()) } {
+                Some(words) => Items::Words(words),
+                // SAFETY: as above.
+                None => Items::Places(words.map(|p| unsafe { share_json_handle(p) }).collect()),
+            }
         });
-        GosJson::from_node(JsonNode::Array(out))
+        JsonPlace::from_node(JsonNode::Array(items))
     })
 }
 
@@ -2208,7 +2095,7 @@ pub unsafe extern "C" fn gos_rt_json_array_from_scalar_vec(
                 items.words().map(|word| scalar_json(kind, word)).collect()
             })
         };
-        GosJson::into_raw(serde_json::Value::Array(out))
+        JsonPlace::into_raw(serde_json::Value::Array(out))
     })
 }
 
@@ -2260,7 +2147,7 @@ pub unsafe extern "C" fn gos_rt_json_value_object_n(n: i64, pairs: *const i64) -
                 out.insert(key, v);
             }
         }
-        GosJson::into_raw(serde_json::Value::Object(out))
+        JsonPlace::into_raw(serde_json::Value::Object(out))
     })
 }
 
@@ -2309,7 +2196,7 @@ pub unsafe extern "C" fn gos_rt_json_value_object_keyed(
     key_kind: i64,
 ) -> *mut GosJson {
     ffi_entry!({
-        let mut out: Vec<(String, GosJson)> = Vec::new();
+        let mut out: Vec<(String, JsonPlace)> = Vec::new();
         if !vec.is_null() {
             // SAFETY: `vec` is non-null (checked above) and live for the call (C-ABI contract).
             let header = unsafe { &*vec };
@@ -2332,7 +2219,7 @@ pub unsafe extern "C" fn gos_rt_json_value_object_keyed(
                 }
             }
         }
-        GosJson::from_node(JsonNode::object(out))
+        JsonPlace::from_node(JsonNode::object(out))
     })
 }
 
@@ -2621,7 +2508,7 @@ pub unsafe extern "C" fn gos_rt_json_writer_value(w: *mut JsonTokenWriter, j: *c
                     // `to_writer_pretty` always indents from column zero, so
                     // the rendered lines are shifted to the depth this value
                     // sits at before they are appended.
-                    let nested = render_json_bytes(json, true);
+                    let nested = render_json_bytes(&json, true);
                     if !nested.is_empty() {
                         let depth = writer.open.len();
                         let text = String::from_utf8_lossy(&nested).into_owned();
@@ -2636,7 +2523,7 @@ pub unsafe extern "C" fn gos_rt_json_writer_value(w: *mut JsonTokenWriter, j: *c
                         }
                     }
                 }
-                Some(json) => writer.sink.append(&render_json_bytes(json, false)),
+                Some(json) => writer.sink.append(&render_json_bytes(&json, false)),
                 None => writer.sink.append(b"null"),
             }
         }
@@ -2660,7 +2547,6 @@ pub unsafe extern "C" fn gos_rt_json_writer_finish(w: *mut JsonTokenWriter) -> *
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::Ordering;
 
     #[test]
     fn a_parsed_document_renders_from_its_tape_as_the_transcoder_does() {
@@ -2714,14 +2600,14 @@ mod tests {
         ] {
             let handle = json_raw_handle(text);
             // SAFETY: `handle` is the live handle made above.
-            let json = unsafe { &*handle };
+            let json = unsafe { json_handle(handle) }.expect("a value");
             assert_eq!(
-                String::from_utf8_lossy(&render_json_bytes(json, false)),
+                String::from_utf8_lossy(&render_json_bytes(&json, false)),
                 compact,
                 "{text}"
             );
             assert_eq!(
-                String::from_utf8_lossy(&render_json_bytes(json, true)),
+                String::from_utf8_lossy(&render_json_bytes(&json, true)),
                 pretty,
                 "{text}"
             );
@@ -2742,10 +2628,24 @@ mod tests {
         json_raw_handle(text)
     }
 
+    /// The array `json::Value::Array` makes of `handles`.
+    fn array_of(handles: &[*const GosJson]) -> JsonNode {
+        // SAFETY: every caller passes live handles.
+        unsafe {
+            match HandleWords::sharing(handles.iter().copied()) {
+                Some(words) => JsonNode::Array(Items::Words(words)),
+                None => JsonNode::Array(Items::Places(
+                    handles.iter().map(|&p| share_json_handle(p)).collect(),
+                )),
+            }
+        }
+    }
+
     /// The compact rendering of the value `handle` reads.
     fn compact(handle: *const GosJson) -> String {
         // SAFETY: every caller passes a live handle.
-        String::from_utf8(render_json_bytes(unsafe { &*handle }, false)).expect("JSON is UTF-8")
+        let json = unsafe { json_handle(handle) }.expect("a live handle");
+        String::from_utf8(render_json_bytes(&json, false)).expect("JSON is UTF-8")
     }
 
     #[test]
@@ -2754,35 +2654,27 @@ mod tests {
         // SAFETY: `doc` is the live handle made above; each child handle made
         // here is freed once below.
         unsafe {
-            let a = json_box(
-                (*doc)
-                    .json_ref()
-                    .get("a")
-                    .map(|v| (*doc).child(v))
-                    .map(|p| *Box::from_raw(p))
-                    .expect("a"),
-            );
-            let b = json_box(
-                (*doc)
-                    .json_ref()
-                    .get("b")
-                    .map(|v| (*doc).child(v))
-                    .map(|p| *Box::from_raw(p))
-                    .expect("b"),
-            );
-            let holders = std::sync::Arc::strong_count(&(*doc).tree);
-            let built = GosJson::from_node(JsonNode::Array(vec![(*b).share(), (*a).share()]));
-            // Building it took a handle per child and copied neither.
-            assert_eq!(std::sync::Arc::strong_count(&(*doc).tree), holders + 2);
+            let held = json_handle(doc).expect("a live handle");
+            let a = held.child(held.json_ref().get("a").expect("a"));
+            let b = held.child(held.json_ref().get("b").expect("b"));
+            let holders = held.tree.references();
+            let built = JsonPlace::from_node(array_of(&[b, a]));
+            // Each element is a reference to the document it lies in, and
+            // neither was copied.
+            assert_eq!(held.tree.references(), holders + 2);
             assert_eq!(compact(built), r#"[{"c":null},[1,2.5,"x\ny"]]"#);
-            assert_eq!((*built).built().map(JsonNode::len), Some(2));
+            assert_eq!(json_built(built).map(JsonNode::len), Some(2));
             // A read that wants a tree gets the same value.
             assert_eq!(
-                (*built).json_ref().to_value(),
+                json_borrow(built).expect("a value").to_value(),
                 serde_json::json!([{"c": null}, [1, 2.5, "x\ny"]])
             );
             assert_eq!(
-                String::from_utf8(render_json_bytes(&*built, true)).expect("UTF-8"),
+                String::from_utf8(render_json_bytes(
+                    &json_handle(built).expect("a value"),
+                    true
+                ))
+                .expect("UTF-8"),
                 serde_json::to_string_pretty(&serde_json::json!([{"c": null}, [1, 2.5, "x\ny"]]))
                     .expect("renders")
             );
@@ -2797,16 +2689,16 @@ mod tests {
 
     #[test]
     fn an_object_built_from_pairs_orders_its_keys_and_keeps_the_last_of_a_repeat() {
-        let one = GosJson::into_raw(serde_json::json!(1));
-        let two = GosJson::into_raw(serde_json::json!([2, "<&>"]));
-        let three = GosJson::into_raw(serde_json::json!({"k": 3}));
+        let one = JsonPlace::into_raw(serde_json::json!(1));
+        let two = JsonPlace::into_raw(serde_json::json!([2, "<&>"]));
+        let three = JsonPlace::into_raw(serde_json::json!({"k": 3}));
         // SAFETY: the three handles above are live and freed once below.
         unsafe {
             let node = JsonNode::object(vec![
-                ("b".to_string(), (*one).share()),
-                ("a\"q".to_string(), (*two).share()),
-                ("b".to_string(), (*three).share()),
-                (String::new(), (*one).share()),
+                ("b".to_string(), share_json_handle(one)),
+                ("a\"q".to_string(), share_json_handle(two)),
+                ("b".to_string(), share_json_handle(three)),
+                (String::new(), share_json_handle(one)),
             ]);
             assert_eq!(node.len(), 3);
             assert!(
@@ -2815,16 +2707,16 @@ mod tests {
             );
             assert!(node.member("missing").is_none());
             assert!(node.element(0).is_none());
-            let built = GosJson::from_node(node);
+            let built = JsonPlace::from_node(node);
             let expected = serde_json::json!({"": 1, "a\"q": [2, "<&>"], "b": {"k": 3}});
             assert_eq!(
                 compact(built),
                 String::from_utf8(render_json_direct_bytes(&expected, false)).expect("UTF-8")
             );
-            assert_eq!((*built).json_ref().to_value(), expected);
+            assert_eq!(json_borrow(built).expect("a value").to_value(), expected);
             // A built value nested in another renders in place too.
-            let outer =
-                GosJson::from_node(JsonNode::Array(vec![(*built).share(), GosJson::null()]));
+            let null = JsonPlace::null_ptr();
+            let outer = JsonPlace::from_node(array_of(&[built, null]));
             assert_eq!(
                 compact(outer),
                 String::from_utf8(render_json_direct_bytes(
@@ -2833,26 +2725,66 @@ mod tests {
                 ))
                 .expect("UTF-8")
             );
-            for handle in [one, two, three, built, outer] {
+            for handle in [one, two, three, built, outer, null] {
                 gos_rt_json_free(handle);
             }
         }
     }
 
     #[test]
+    fn an_array_of_values_from_several_documents_outlives_them() {
+        let first = parsed_handle(r#"["a",[1,2]]"#);
+        let second = parsed_handle(r#"{"k":{"z":1,"b":2}}"#);
+        let view = JsonPlace::into_raw(serde_json::json!({"deep": [true]}));
+        // SAFETY: every handle is live until it is freed, once.
+        unsafe {
+            let child = |of: *mut GosJson, at: usize| {
+                let held = json_handle(of).expect("a value");
+                held.child(held.json_ref().at(at).expect("an element"))
+            };
+            let text = child(first, 0);
+            let list = child(first, 1);
+            let member = {
+                let held = json_handle(second).expect("a value");
+                held.child(held.json_ref().get("k").expect("a member"))
+            };
+            let boxed = {
+                let held = json_handle(view).expect("a value");
+                held.child(held.json_ref().get("deep").expect("a member"))
+            };
+            // All of them fit a word; with the view among them they do not.
+            let words = JsonPlace::from_node(array_of(&[list, text, member, list]));
+            let places = JsonPlace::from_node(array_of(&[list, boxed, member]));
+            for handle in [first, second, view, text, list, member, boxed] {
+                gos_rt_json_free(handle);
+            }
+            assert_eq!(compact(words), r#"[[1,2],"a",{"b":2,"z":1},[1,2]]"#);
+            assert_eq!(compact(places), r#"[[1,2],[true],{"b":2,"z":1}]"#);
+            let listed = crate::c_abi::result::result_payload_of(gos_rt_json_as_array_opt(words))
+                as *mut GosVec;
+            gos_rt_json_free(words);
+            let items = crate::c_abi::vec::VecView::of(listed).expect("a list");
+            assert_eq!(items.len(), 4);
+            assert_eq!(compact(items.pointer_at::<GosJson>(2)), r#"{"b":2,"z":1}"#);
+            crate::c_abi::map::gos_rt_vec_free(listed);
+            gos_rt_json_free(places);
+        }
+    }
+
+    #[test]
     fn aggregate_json_fields_count_an_owner_and_release_once() {
-        let original = GosJson::into_raw(serde_json::json!({"kept": true}));
+        let original = JsonPlace::into_raw(serde_json::json!({"kept": true}));
         let mut field = original;
         // SAFETY: the field contains the live original handle, and each release
         // below releases one reference or reads the cleared null field.
         unsafe {
-            let owners = |handle: *mut GosJson| (*handle).owners.load(Ordering::Relaxed);
+            let owners = |handle: *mut GosJson| handle::handle_references(handle);
             gos_rt_json_field_clone(&raw mut field);
             assert_eq!(original, field);
             assert_eq!(owners(field), 2);
             gos_rt_json_free(original);
             assert_eq!(
-                (*field).json_ref().to_value(),
+                json_borrow(field).expect("a value").to_value(),
                 serde_json::json!({"kept": true})
             );
             assert_eq!(owners(field), 1);
@@ -2865,7 +2797,7 @@ mod tests {
     #[test]
     fn copied_aggregate_metadata_owns_its_json_child() {
         use gossamer_abi::rc::{RC_CHILD_JSON, RC_CHILD_KIND_SHIFT, RC_KIND_STRUCT};
-        let original = GosJson::into_raw(serde_json::json!({"kept": true}));
+        let original = JsonPlace::into_raw(serde_json::json!({"kept": true}));
         let meta = [
             RC_KIND_STRUCT,
             1,
@@ -2881,9 +2813,9 @@ mod tests {
                 crate::c_abi::rc::gos_rt_enum_box_aggr(8, meta.as_ptr(), source.as_ptr().cast());
             let child = copy.cast::<*mut GosJson>().read_unaligned();
             assert_eq!(child, original);
-            assert_eq!((*original).owners.load(Ordering::Relaxed), 2);
+            assert_eq!(handle::handle_references(original), 2);
             crate::c_abi::rc::gos_rt_rc_release(copy);
-            assert_eq!((*original).owners.load(Ordering::Relaxed), 1);
+            assert_eq!(handle::handle_references(original), 1);
             gos_rt_json_free(original);
         }
     }
@@ -3102,7 +3034,7 @@ mod tests {
         let json = crate::c_abi::result::gos_rt_result_payload(parsed) as *mut GosJson;
         // SAFETY: every pointer argument is a value this test built above and still holds live; a
         // null one is accepted by the callee.
-        let handle = unsafe { &*json };
+        let handle = unsafe { json_handle(json) }.expect("a value");
         assert!(matches!(&*handle.tree, JsonTree::Tape(_)));
         // SAFETY: every pointer argument is a value this test built above and still holds live; a
         // null one is accepted by the callee.

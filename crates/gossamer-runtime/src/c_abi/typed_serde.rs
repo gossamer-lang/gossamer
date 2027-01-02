@@ -1619,7 +1619,7 @@ pub unsafe extern "C" fn gos_rt_serde_wr_json(w: i64, value: *const GosJson) {
             b"null".to_vec()
         } else {
             // SAFETY: `value` is this shim's JSON argument, non-null and live.
-            super::json::render_json_bytes(unsafe { &*value }, false)
+            unsafe { super::json::json_text_bytes(value) }
         };
         // SAFETY: `w` is this shim's writer handle.
         unsafe { with_writer(w, |out| out.extend_from_slice(&rendered)) };

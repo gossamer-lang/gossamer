@@ -945,6 +945,15 @@ fn add_build_environment(add: &mut impl FnMut(&str, &[u8])) {
             }
         }
     }
+    // `GOS_RUNTIME_LIB_<TRIPLE>` names the archive one target links.
+    let mut archives: Vec<_> = std::env::vars_os()
+        .filter(|(name, _)| name.to_string_lossy().starts_with("GOS_RUNTIME_LIB_"))
+        .collect();
+    archives.sort();
+    for (name, path) in archives {
+        add("env-archive", name.to_string_lossy().as_bytes());
+        add("env-file", file_stamp_identity(Path::new(&path)).as_bytes());
+    }
 }
 
 /// Fingerprints everything available before the frontend that can affect the

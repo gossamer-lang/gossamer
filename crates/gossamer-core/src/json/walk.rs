@@ -22,6 +22,7 @@ pub(super) fn tape(source: &str, max_depth: usize, capacity: usize) -> Option<Ta
             nodes: Vec::with_capacity(capacity),
             objects: Vec::new(),
             arrays: Vec::new(),
+            order: None,
         },
     };
     walk.document(max_depth, false, &mut Vec::new())?;
@@ -187,102 +188,99 @@ struct Open {
     object: bool,
 }
 
-/// What the byte at the cursor must begin.
-enum Next {
-    Value,
-    Key,
-    AfterValue,
-}
-
 impl<const RECORD: bool> Walk<'_, RECORD> {
     /// Reads one value at the cursor: the whole document, which must end
     /// there, or with `single` just that value, whatever follows it.
     fn document(&mut self, max_depth: usize, single: bool, open: &mut Vec<Open>) -> Option<()> {
-        let mut next = Next::Value;
-        loop {
-            self.skip_whitespace();
-            match next {
-                Next::Value => {
-                    let byte = *self.bytes.get(self.at)?;
-                    next = match byte {
-                        b'{' | b'[' => {
-                            if open.len() >= max_depth {
-                                return None;
-                            }
-                            let object = byte == b'{';
-                            let (kind, close) = if object {
-                                (TapeKind::Object, b'}')
-                            } else {
-                                (TapeKind::Array, b']')
-                            };
-                            let slot = self.open(kind);
-                            self.at += 1;
-                            open.push(Open {
-                                slot,
-                                count: 0,
-                                object,
-                            });
-                            self.skip_whitespace();
-                            if self.bytes.get(self.at) == Some(&close) {
-                                self.at += 1;
-                                self.close(open.pop()?);
-                                Next::AfterValue
-                            } else if object {
-                                Next::Key
-                            } else {
-                                Next::Value
-                            }
-                        }
-                        b'"' => {
-                            self.string()?;
-                            Next::AfterValue
-                        }
-                        b't' => self.literal(b"true", TapeKind::True)?,
-                        b'f' => self.literal(b"false", TapeKind::False)?,
-                        b'n' => self.literal(b"null", TapeKind::Null)?,
-                        b'-' | b'0'..=b'9' => {
-                            self.number()?;
-                            Next::AfterValue
-                        }
-                        _ => return None,
+        'value: loop {
+            match self.token()? {
+                b'"' => self.string()?,
+                b'-' | b'0'..=b'9' => self.number()?,
+                byte @ (b'{' | b'[') => {
+                    if open.len() >= max_depth {
+                        return None;
+                    }
+                    let object = byte == b'{';
+                    let (kind, close) = if object {
+                        (TapeKind::Object, b'}')
+                    } else {
+                        (TapeKind::Array, b']')
                     };
-                }
-                Next::Key => {
-                    if self.bytes.get(self.at) != Some(&b'"') {
-                        return None;
-                    }
-                    self.string()?;
-                    self.skip_whitespace();
-                    if self.bytes.get(self.at) != Some(&b':') {
-                        return None;
-                    }
+                    let slot = self.open(kind);
                     self.at += 1;
-                    next = Next::Value;
-                }
-                Next::AfterValue => {
-                    let Some(top) = open.last_mut() else {
-                        return (single || self.at == self.bytes.len()).then_some(());
+                    let container = Open {
+                        slot,
+                        count: 0,
+                        object,
                     };
-                    top.count += 1;
-                    let object = top.object;
-                    match self.bytes.get(self.at) {
-                        Some(b',') => {
-                            self.at += 1;
-                            next = if object { Next::Key } else { Next::Value };
+                    if self.token()? == close {
+                        self.at += 1;
+                        self.close(container);
+                    } else {
+                        open.push(container);
+                        if object {
+                            self.key()?;
                         }
-                        Some(b'}') if object => {
-                            self.at += 1;
-                            self.close(open.pop()?);
-                        }
-                        Some(b']') if !object => {
-                            self.at += 1;
-                            self.close(open.pop()?);
-                        }
-                        _ => return None,
+                        continue 'value;
                     }
                 }
+                b't' => self.literal(b"true", TapeKind::True)?,
+                b'f' => self.literal(b"false", TapeKind::False)?,
+                b'n' => self.literal(b"null", TapeKind::Null)?,
+                _ => return None,
+            }
+            // A value was read: the container it is in goes on or ends, and an
+            // ending container is a value read in its own container.
+            loop {
+                let Some(top) = open.last_mut() else {
+                    self.skip_whitespace();
+                    return (single || self.at == self.bytes.len()).then_some(());
+                };
+                top.count += 1;
+                let object = top.object;
+                match self.token()? {
+                    b',' => {
+                        self.at += 1;
+                        if object {
+                            self.key()?;
+                        }
+                        continue 'value;
+                    }
+                    b'}' if object => {}
+                    b']' if !object => {}
+                    _ => return None,
+                }
+                self.at += 1;
+                let container = open.pop()?;
+                self.close(container);
             }
         }
+    }
+
+    /// Reads a member's key and the colon after it.
+    #[inline]
+    fn key(&mut self) -> Option<()> {
+        if self.token()? != b'"' {
+            return None;
+        }
+        self.string()?;
+        if self.token()? != b':' {
+            return None;
+        }
+        self.at += 1;
+        Some(())
+    }
+
+    /// The byte of the next token, past any whitespace, with the cursor on it.
+    #[inline]
+    fn token(&mut self) -> Option<u8> {
+        let byte = *self.bytes.get(self.at)?;
+        // Every token starts above the space.
+        if byte > b' ' {
+            return Some(byte);
+        }
+        self.skip_whitespace();
+        self.bytes.get(self.at).copied()
     }
 
     fn skip_whitespace(&mut self) {
@@ -332,13 +330,13 @@ impl<const RECORD: bool> Walk<'_, RECORD> {
             TapeNode::from_word(extent | (u64::from(container.count) << 32));
     }
 
-    fn literal(&mut self, spelling: &[u8], kind: TapeKind) -> Option<Next> {
+    fn literal(&mut self, spelling: &[u8], kind: TapeKind) -> Option<()> {
         if !self.bytes[self.at..].starts_with(spelling) {
             return None;
         }
         self.scalar(kind, self.at, spelling.len());
         self.at += spelling.len();
-        Some(Next::AfterValue)
+        Some(())
     }
 
     /// Reads the string whose opening quote is at the cursor.

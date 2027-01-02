@@ -238,6 +238,9 @@ pub(crate) struct Builder<'a> {
     /// The enums whose key layout is being described, innermost last, so a
     /// payload reaching one of them refers back to it.
     pub(crate) key_enclosing: std::cell::RefCell<Vec<Ty>>,
+    /// The enums stored by value whose layout descriptors are being built,
+    /// outermost first: one that comes up again inside itself has none.
+    pub(crate) key_flat_enclosing: std::cell::RefCell<Vec<Ty>>,
     /// `(frame, expression)` positions in `defer_stack` running on the exit
     /// edge being lowered: they are no longer pending there.
     pub(crate) running_defers: Vec<(usize, usize)>,

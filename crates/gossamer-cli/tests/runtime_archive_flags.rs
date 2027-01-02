@@ -46,6 +46,15 @@ fn release_archive_script_carries_the_build_script_flags() {
     }
 }
 
+/// Cargo leaves link-time optimization out of a unit that also makes an rlib.
+#[test]
+fn release_archive_script_asks_for_the_archive_alone() {
+    let archive_script = read("scripts/build-runtime-archive.sh");
+    assert!(archive_script.contains("--crate-type staticlib"));
+    assert!(archive_script.contains("build=(cargo rustc)"));
+    assert!(archive_script.contains("build=(cargo-zigbuild rustc)"));
+}
+
 #[test]
 fn shipped_archives_leave_frame_pointers_to_the_opt_in() {
     let shared_flags = read("crates/gossamer-driver/src/archive_flags.rs");

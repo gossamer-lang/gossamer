@@ -34,5 +34,13 @@ if [ "$subcommand" = zigbuild ]; then
     esac
 fi
 
+# The archive is the only crate type asked for: with the crate's rlib in the
+# same unit cargo leaves link-time optimization out.
+case "$subcommand" in
+    zigbuild) build=(cargo-zigbuild rustc) ;;
+    *) build=(cargo rustc) ;;
+esac
+
 RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }$flags" \
-    cargo "$subcommand" --release --target "$triple" -p gossamer-runtime
+    "${build[@]}" --release --target "$triple" -p gossamer-runtime \
+    --lib --crate-type staticlib

@@ -1,0 +1,108 @@
+// Lists taken out of a document and objects given new members are changed
+// where they lie when nothing else holds them. Every other holder keeps the
+// value it had.
+use std::encoding::json
+
+fn show(label: String, v: json::Value) { println(f"{label}: {json::encode(v).unwrap()}") }
+
+// `v` with every array in it backwards.
+fn backwards(v: json::Value) -> json::Value {
+    if let Some(mut items) = json::as_array(v) {
+        for i in 0..items.len() {
+            if json::len(items[i]).is_some() { items[i] = backwards(items[i]) }
+        }
+        let middle = items.len() / 2
+        items.reverse()
+        items[0..middle].reverse()
+        items[0..middle].reverse()
+        return json::Value::Array(items)
+    }
+    let Some(members) = json::entries(v) else { return v }
+    let mut out = v
+    for (key, member) in members {
+        if json::len(member).is_some() { out = json::set(out, key, backwards(member)) }
+    }
+    out
+}
+
+fn held_by_others() {
+    let doc = json::parse("{\"b\": [1, 2, [3, 4]], \"a\": {\"x\": [5, 6]}, \"n\": null}").unwrap()
+    let kept = doc
+    let list = json::get(doc, "b").unwrap()
+    let turned = backwards(doc)
+    show("turned", turned)
+    show("again", backwards(turned))
+    show("doc", doc)
+    show("kept", kept)
+    show("list", list)
+
+    let one = json::set(turned, "c", json::Value::Int(1))
+    let two = json::set(one, "c", json::Value::Int(2))
+    let three = json::set(two, "a", json::get(one, "b").unwrap())
+    show("one", one)
+    show("two", two)
+    show("three", three)
+    show("turned", turned)
+
+    if let Some(mut items) = json::as_array(list) {
+        let before = items
+        items[0] = json::Value::String("first")
+        items.push(list)
+        show("items", json::Value::Array(items))
+        show("before", json::Value::Array(before))
+    }
+}
+
+fn members_of_every_kind() {
+    let text = "{\"z\": 1, \"\\u0061\\\"q\": [true], \"Grüße\": \"\\u00fc\\u65e5\", \"z\": {\"k\": 2.5}}"
+    let parsed = json::parse(text, duplicate_keys: json::DuplicateKeys::UseLast).unwrap()
+    let changed = parsed.set("m", 7).set("z", false).set("0", "zero")
+    for doc in #[parsed, changed, backwards(changed)] {
+        for (key, value) in json::entries(doc).unwrap() {
+            println(f"  {key} ({key.len()}) = {json::encode(value).unwrap()}")
+        }
+        println(f"  {json::len(doc):?} {json::keys(doc):?} {json::get(doc, "m").is_some()}")
+    }
+    println(f"{json::entries(json::Value::Int(1)).is_none()} {json::entries(json::parse("{}").unwrap()).unwrap().len()}")
+}
+
+fn in_a_region_and_a_goroutine() {
+    let doc = json::parse("[[1, 2, 3], {\"k\": [4, 5]}, \"s\"]").unwrap()
+    let mut total = 0
+    arena {
+        for _ in 0..3 { total += json::encode(backwards(doc)).unwrap().len() }
+    }
+    println(f"{total}")
+    let object = json::at(doc, 1).unwrap()
+    let mut sizes = 0
+    let ended = cohort {
+        let workers = (0..4).map(|n| spawn(|| {
+            json::encode(backwards(json::set(object, "n", json::Value::Int(n)))).unwrap().len()
+        }))
+        for worker in workers { sizes += worker.join().unwrap_or(0) }
+    }
+    println(f"{sizes} {ended.is_ok()}")
+    show("doc", doc)
+}
+
+// Past a few hundred bytes a string that is not ASCII finds its characters
+// through an index.
+fn long_text() {
+    let doc = json::parse(f"[\"{"日本語x".repeat(200)}\", \"{"\\u00e9a".repeat(300)}\"]").unwrap()
+    for item in json::as_array(doc).unwrap() {
+        let text = json::as_str(item).unwrap()
+        let copy = text
+        println(f"{text.len()} {text.byte_len()} {text[401]} {copy[text.len() - 1]} {text.find("x"):?}")
+        let _ = cohort {
+            println(f"{spawn(|| copy[350]).join().unwrap_or('-')}")
+        }
+        println(text.chars().rev().take(3).collect::<String>())
+    }
+}
+
+fn main() {
+    held_by_others()
+    members_of_every_kind()
+    in_a_region_and_a_goroutine()
+    long_text()
+}

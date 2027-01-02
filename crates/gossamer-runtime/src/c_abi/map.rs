@@ -4881,7 +4881,15 @@ pub(crate) unsafe fn vec_release_buffer(boxed: &GosVec) {
             // says.
             unsafe { crate::c_abi::vec::vec_release_owned_children(boxed) };
         }
-        if !matches!(
+        if boxed.elem_kind == vec_elem_kind::JSON && boxed.elem_bytes as usize == 8 {
+            // SAFETY: a `JSON`-kind vec owns the handle in each of its `len` initialised slots.
+            unsafe {
+                crate::c_abi::json::json_free_run(
+                    boxed.ptr.as_const_ptr(),
+                    boxed.len.max(0) as usize,
+                );
+            };
+        } else if !matches!(
             boxed.elem_kind,
             vec_elem_kind::PRIMITIVE | vec_elem_kind::SIGNED | vec_elem_kind::F32
         ) && boxed.elem_bytes as usize == 8
@@ -4938,12 +4946,6 @@ pub(crate) unsafe fn vec_release_buffer(boxed: &GosVec) {
                         // SAFETY: a `WEAK`-kind vec holds a weak share of each non-null
                         // element.
                         unsafe { crate::c_abi::rc::gos_rt_rc_weak_release(slot) };
-                    }
-                    vec_elem_kind::JSON => {
-                        // Each element is a handle holding a share of the
-                        // document's tree; the tree dies with its last one.
-                        // SAFETY: a `JSON`-kind vec owns each non-null element's handle.
-                        unsafe { crate::c_abi::json::gos_rt_json_free(slot.cast()) };
                     }
                     _ => {}
                 }

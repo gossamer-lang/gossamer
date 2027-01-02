@@ -90,7 +90,7 @@ pub unsafe extern "C" fn gos_rt_yaml_parse_with(s: *const c_char, duplicates: i6
             crate::yaml_node::DuplicateKeys::from_index(duplicates),
         ) {
             Ok(json_val) => {
-                let ptr = crate::c_abi::json::GosJson::into_raw(json_val);
+                let ptr = crate::c_abi::json::JsonPlace::into_raw(json_val);
                 gos_rt_result_new(0, ptr as i64)
             }
             Err(e) => yaml_result_err(&format!("yaml::parse: {e}")),
@@ -189,7 +189,7 @@ pub unsafe extern "C" fn gos_rt_yaml_parse_all(s: *const c_char) -> i128 {
         let vec =
             { crate::c_abi::vec::gos_rt_vec_new_typed(8, crate::c_abi::vec::vec_elem_kind::JSON) };
         for doc in docs {
-            let ptr = crate::c_abi::json::GosJson::into_raw(doc);
+            let ptr = crate::c_abi::json::JsonPlace::into_raw(doc);
             // SAFETY: `vec` is the fresh vec made above, or null, which `gos_rt_vec_push_i64`
             // accepts.
             unsafe { crate::c_abi::vec::gos_rt_vec_push_i64(vec, ptr as i64) };

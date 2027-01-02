@@ -1821,6 +1821,10 @@ impl TypeChecker<'_> {
             // parameter's `ParamIdx` indexes the substitution vector
             // directly); the const mask records which positions take a
             // `GenericArg::Const`.
+            let type_bounds = self.type_bounds_of(decl);
+            if !type_bounds.is_empty() {
+                self.fn_type_bounds.insert(def, type_bounds);
+            }
             let has_type_or_const = decl.generics.params.iter().any(|p| {
                 matches!(
                     p,
@@ -1904,6 +1908,28 @@ impl TypeChecker<'_> {
                 );
             }
         }
+    }
+
+    /// `decl`'s `where` predicates on named types that are not type
+    /// parameters in scope.
+    fn type_bounds_of(&mut self, decl: &FnDecl) -> Vec<(Ty, Vec<String>)> {
+        if decl.where_clause.is_empty() {
+            return Vec::new();
+        }
+        let prior = self.enter_fn_generic_scope(&decl.generics);
+        let mut out = Vec::new();
+        for predicate in &decl.where_clause.predicates {
+            let gossamer_ast::TypeKind::Path(_) = &predicate.bounded.kind else {
+                continue;
+            };
+            let ty = self.type_from_ast(&predicate.bounded);
+            if matches!(self.tcx.kind(ty), Some(TyKind::Param { .. })) {
+                continue;
+            }
+            out.push((ty, bound_names(&predicate.bounds)));
+        }
+        self.leave_generic_scope(prior);
+        out
     }
 
     pub(super) fn register_fn_sig_anonymous(&mut self, decl: &FnDecl) {
@@ -2207,6 +2233,8 @@ impl TypeChecker<'_> {
         let prior_assoc_bindings =
             std::mem::replace(&mut self.current_assoc_bindings, assoc_bindings);
         let prior_bounds = std::mem::replace(&mut self.current_param_bounds, bounds);
+        let type_bounds = self.type_bounds_of(decl);
+        let prior_type_bounds = std::mem::replace(&mut self.current_type_bounds, type_bounds);
         self.push_scope();
         for param in &decl.params {
             self.bind_fn_param(param);
@@ -2263,6 +2291,7 @@ impl TypeChecker<'_> {
         }
         self.pop_scope();
         self.current_param_bounds = prior_bounds;
+        self.current_type_bounds = prior_type_bounds;
         self.current_assoc_bindings = prior_assoc_bindings;
         self.leave_generic_scope(prior_scope);
     }

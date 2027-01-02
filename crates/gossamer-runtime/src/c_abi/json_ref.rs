@@ -139,8 +139,7 @@ impl<'a> JsonRef<'a> {
             Self::Value(_) => 0,
             Self::Tape(t, i) => match t.node(i).kind() {
                 TapeKind::Array => t.tape().count(i) as usize,
-                TapeKind::Object if t.tape().count(i) <= 1 => t.tape().count(i) as usize,
-                TapeKind::Object => t.members(i).len(),
+                TapeKind::Object => t.member_count(i),
                 TapeKind::Str => t.span(i).len() - 2,
                 TapeKind::StrEscaped => t.string(i).len(),
                 _ => 0,
@@ -182,6 +181,13 @@ impl<'a> JsonRef<'a> {
         }
     }
 
+    pub(crate) fn is_object(self) -> bool {
+        match self {
+            Self::Value(v) => v.is_object(),
+            Self::Tape(t, i) => t.node(i).kind() == TapeKind::Object,
+        }
+    }
+
     /// The value an RFC 6901 JSON Pointer names below this one.
     pub(crate) fn pointer(self, pointer: &str) -> Option<Self> {
         gossamer_core::json::pointer_tokens(pointer)?
@@ -217,7 +223,7 @@ impl<'a> JsonRef<'a> {
             }
             Self::Value(_) => None,
             Self::Tape(t, i) if t.node(i).kind() == TapeKind::Object => {
-                Some(t.members(i).iter().map(|&k| t.string(k)).collect())
+                Some(t.sorted_members(i).iter().map(|&k| t.string(k)).collect())
             }
             Self::Tape(..) => None,
         }

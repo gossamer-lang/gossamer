@@ -37,6 +37,38 @@ fn main() {
         set_of("x", "y", "x").is_subset(a)
         a.is_superset(set_of("x", "x", "x"))
         a.is_disjoint(set_of("q", "r", "s")))
+
+    removal_order()
+}
+
+// Every tier seats the elements that stay in the same places.
+fn removal_order() {
+    let mut numbers: Set<i64> = #{}
+    let mut words: Set<String> = #{}
+    let mut pairs: Set<(i64, i64)> = #{}
+    for n in 0..200 {
+        numbers.insert(n)
+        words.insert(f"w{n}")
+        pairs.insert((n, n * n))
+    }
+    for n in 0..200 {
+        if n % 3 == 0 {
+            numbers.remove(n)
+            words.remove(f"w{n}")
+            pairs.remove((n, n * n))
+        }
+    }
+    println(f"{numbers.len()} {words.len()} {pairs.len()}")
+
+    let mut walk: Vec<i64> = #[]
+    for n in numbers { walk.push(n) }
+    println(f"{walk}")
+    let mut spelled = ""
+    for w in words { spelled += w }
+    println(spelled)
+    let mut sums: Vec<i64> = #[]
+    for (a, b) in pairs { sums.push(a + b) }
+    println(f"{sums}")
 }
 
 #[cfg(test)]

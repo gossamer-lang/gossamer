@@ -32,6 +32,8 @@ fn a_pattern_that_compiles_or_is_built_at_run_time_is_accepted() {
     for body in [
         "let r = regex::compile(\"^\\\\d{4}-\\\\p{L}+$\")",
         "let p = \"a(b\"\n    let r = regex::new(p)",
+        "let r = regex::compile(r\"^\\d{4}$\")",
+        "let q = sql::statement(r#\"SELECT \"id\" FROM users\"#)",
     ] {
         let (_, diags) = diagnostics(body);
         assert!(diags.is_empty(), "{body}: {diags:?}");

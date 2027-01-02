@@ -3617,6 +3617,13 @@ mod tests {
         blob
     }
 
+    /// Gives back the one share of a stream [`open_stream`] answered, and with
+    /// it the content type the stream holds.
+    fn free_stream(blob: *mut i64) {
+        // SAFETY: `blob` is a live counted record this test holds the one share of.
+        unsafe { crate::c_abi::rc::gos_rt_rc_release(blob.cast()) };
+    }
+
     fn next_chunk_bytes(blob: *const i64, max: i64) -> Option<Vec<u8>> {
         // SAFETY: every pointer argument is a value this test built above and still holds live; a
         // null one is accepted by the callee.
@@ -3767,12 +3774,7 @@ mod tests {
         // EOF dropped the stream from the registry; further calls
         // keep returning None instead of erroring.
         assert_eq!(next_chunk_bytes(blob, 4), None);
-        // SAFETY: every pointer argument is a value this test built above and still holds live; a
-        // null one is accepted by the callee.
-        unsafe { crate::c_abi::string::gos_rt_str_free((*blob.add(2)) as *mut c_char) };
-        // SAFETY: the pointer is a box this test's constructor call answered, reclaimed once here
-        // and not used again.
-        drop(unsafe { Box::from_raw(blob.cast::<[i64; 3]>()) });
+        free_stream(blob);
         server.join().unwrap();
     }
 
@@ -3795,12 +3797,7 @@ mod tests {
         assert_eq!(next_chunk_bytes(blob, 4).as_deref(), Some(&b"beta"[..]));
         assert_eq!(next_chunk_bytes(blob, 4).as_deref(), Some(&b"!"[..]));
         assert_eq!(next_chunk_bytes(blob, 4), None);
-        // SAFETY: every pointer argument is a value this test built above and still holds live; a
-        // null one is accepted by the callee.
-        unsafe { crate::c_abi::string::gos_rt_str_free((*blob.add(2)) as *mut c_char) };
-        // SAFETY: the pointer is a box this test's constructor call answered, reclaimed once here
-        // and not used again.
-        drop(unsafe { Box::from_raw(blob.cast::<[i64; 3]>()) });
+        free_stream(blob);
         server.join().unwrap();
     }
 
@@ -3859,12 +3856,7 @@ mod tests {
         // SAFETY: the pointer is a box this test's constructor call answered, reclaimed once here
         // and not used again.
         unsafe { gos_rt_http_response_free(resp) };
-        // SAFETY: every pointer argument is a value this test built above and still holds live; a
-        // null one is accepted by the callee.
-        unsafe { crate::c_abi::string::gos_rt_str_free((*blob.add(2)) as *mut c_char) };
-        // SAFETY: the pointer is a box this test's constructor call answered, reclaimed once here
-        // and not used again.
-        drop(unsafe { Box::from_raw(blob.cast::<[i64; 3]>()) });
+        free_stream(blob);
         server.join().unwrap();
     }
 

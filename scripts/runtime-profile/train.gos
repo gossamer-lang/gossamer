@@ -1,0 +1,330 @@
+// The work the runtime archive's profile is recorded from: what programs ask
+// of the runtime most, in about equal parts. `record.sh` links it to an
+// archive that counts as it runs and builds the shipped one from the counts.
+use {
+    std::{bufio, errors, fs, http, regex, sync}
+    std::collections::IndexMap
+    std::encoding::{base64, csv, hex, json}
+    std::sync::channel
+}
+
+// The profile writer an instrumented archive carries.
+unsafe extern "C" {
+    fn __llvm_profile_initialize_file()
+    fn __llvm_profile_write_file() -> i32
+}
+
+struct Rng {
+    state: i64
+
+    fn next(&mut self, below: i64) -> i64 {
+        self.state = (self.state * 1103515245 + 12345) % 2147483648
+        self.state / 65536 % below
+    }
+}
+
+struct Place {
+    city: String
+    zip: String
+    lat: f64
+    lng: f64
+}
+
+struct Person {
+    id: i64
+    name: String
+    active: bool
+    score: f64
+    tags: Vec<String>
+    place: Place
+    note: Option<String>
+}
+
+#[derive(PartialEq, PartialOrd, Ord, Eq)]
+struct Entry {
+    weight: i64
+    name: String
+}
+
+enum Tree {
+    Leaf
+    Node(Tree, i64, Tree)
+}
+
+enum Shape {
+    Circle(f64)
+    Rect { w: f64, h: f64 }
+    Group(Vec<Shape>)
+}
+
+fn words() -> Vec<String> {
+    #["alpha", "beta", "gamma", "delta", "epsilon", "zeta", "eta", "theta", "iota", "kappa", "Grüße", "naïve", "日本語", "line\nbreak", "a \"quoted\" one", "<b>bold</b>"]
+}
+
+fn person(i: i64, rng: &mut Rng) -> Person {
+    let w = words()
+    Person {
+        id: i
+        name: f"{w[rng.next(16)]} {w[rng.next(16)]}"
+        active: i % 3 == 0
+        score: rng.next(100000) as f64 / 8.0
+        tags: (0..rng.next(5)).map(|t| w[t]).collect()
+        place: Place { city: w[rng.next(10)], zip: f"{10000 + i}", lat: 51.5 + i as f64 / 100.0, lng: -0.125 }
+        note: if i % 4 == 0 { Some(w[rng.next(16)]) } else { None }
+    }
+}
+
+// Every array backwards and every number one higher.
+fn changed(v: json::Value) -> json::Value {
+    if let Some(mut items) = json::as_array(v) {
+        for i in 0..items.len() { items[i] = changed(items[i]) }
+        items.reverse()
+        return json::Value::Array(items)
+    }
+    if let Some(members) = json::entries(v) {
+        let mut out = v
+        for (key, member) in members {
+            if json::len(member).is_some() { out = json::set(out, key, changed(member)) }
+        }
+        return out
+    }
+    v
+}
+
+fn documents(rounds: i64) -> Result<i64, errors::Error> {
+    let mut rng = Rng { state: 7 }
+    let mut total = 0
+    for size in [1, 4, 16, 48] {
+        let people: Vec<Person> = (0..size).map(|i| person(i, &mut rng)).collect()
+        let text = json::encode(people)?
+        for _ in 0..rounds * 48 / size {
+            let back = json::decode::<Vec<Person>>(text)?
+            total += json::encode(back)?.len()
+            let doc = json::parse(text)?
+            total += json::encode(changed(doc))?.len()
+            if let Some(first) = json::at(doc, 0) {
+                if let Some(id) = json::get(first, "id") { total += json::as_i64(id).unwrap_or(0) }
+                total += json::keys(first).unwrap_or(#[]).len()
+            }
+        }
+    }
+    Ok(total)
+}
+
+fn collections(rounds: i64) -> i64 {
+    let mut rng = Rng { state: 11 }
+    let w = words()
+    let mut total = 0
+    for round in 0..rounds {
+        let mut counts: Map<String, i64> = {}
+        let mut squares: Map<i64, i64> = {}
+        let mut seen = #{ 0 }
+        let mut ordered: BTreeMap<i64, String> = BTreeMap::new()
+        let mut kept: IndexMap<String, i64> = IndexMap::new()
+        for i in 0..2000 {
+            let n = rng.next(700)
+            counts.inc(f"{w[n % 16]}{n % 97}")
+            squares[n] = n * n
+            if seen.insert(n) { total += 1 }
+            if i % 5 == 0 { seen.remove(n / 2) }
+            if i % 3 == 0 { ordered.insert(n, w[n % 16]) }
+            if i % 7 == 0 { kept.insert(w[n % 16], i) }
+            if squares.contains_key(n + 1) { total += squares[n + 1] % 3 }
+            if let Some(c) = counts.get(w[n % 16]) { total += c }
+        }
+        for (k, v) in counts { total += k.len() + v }
+        for (k, v) in ordered { total += k + v.len() }
+        for k in kept.keys() { total += k.len() }
+        squares.remove(round % 700)
+        for size in [12, 60, 300, 3000] {
+            let mut left: Map<u32, i64> = Map::with_capacity(size)
+            let mut right: Map<u32, i64> = {}
+            for _ in 0..size { left.inc(rng.next(size) as% u32 * 65_537) }
+            for _ in 0..size {
+                let n = rng.next(size) as% u32 * 65_537
+                if right.inc(n) <= left.get(n).unwrap_or(0) { total += 1 }
+            }
+            total += left.len() + right.len()
+        }
+
+        let mut entries: Vec<Entry> = (0..1000).map(|i| Entry { weight: rng.next(5000), name: w[i % 16] }).collect()
+        entries.sort_by_key(|e| e.weight)
+        entries.sort()
+        total += entries[500].weight
+        let mut numbers: Vec<i64> = (0..3000).map(|_| rng.next(100000)).collect()
+        numbers.sort()
+        numbers = numbers.dedup()
+        total += numbers.filter(|n| n % 2 == 0).map(|n| n + 1).sum()
+        total += numbers.binary_search(numbers[10]).unwrap_or(0)
+        let names: Vec<String> = entries.map(|e| e.name)
+        total += names.join(",").len()
+
+        let mut queue: Deque<(i64, i64)> = Deque::new()
+        let mut heap = MinHeap::new()
+        for i in 0..1500 {
+            queue.push_back((i, rng.next(50)))
+            heap.push(rng.next(9000))
+            if i % 3 == 2 {
+                if let Some((a, b)) = queue.pop_front() { total += a % 7 + b }
+                if let Some(top) = heap.pop() { total += top % 5 }
+            }
+        }
+        let mut grid: Vec<Vec<i64>> = #[#[]; 200]
+        for i in 0..4000 { grid[rng.next(200)].push(i) }
+        let copy = grid
+        grid[3].push(1)
+        total += copy.map(|row| row.len()).sum() + grid[3].len()
+    }
+    total
+}
+
+fn text(rounds: i64) -> Result<i64, errors::Error> {
+    let w = words()
+    let mut rng = Rng { state: 5 }
+    let date = regex::compile("(\\d{4})-(\\d{2})-(\\d{2})")
+    let mail = regex::compile("[a-z]+@[a-z]+\\.com")
+    let mut total = 0
+    for _ in 0..rounds {
+        let mut lines = String::with_capacity(40000)
+        for i in 0..400 {
+            lines += f"2026-{1 + i % 12:02}-{1 + i % 28:02} {w[rng.next(16)].trim()} user{i}@host.com took {rng.next(900)}ms, {i as f64 / 7.0:.3}\n"
+        }
+        for line in lines.split("\n") {
+            let fields = line.split(" ")
+            if fields.len() < 4 { continue }
+            total += fields[0].len() + fields[3].to_i64().unwrap_or(1)
+            if line.contains("took") && line.starts_with("2026") { total += line.find("took").unwrap_or(0) }
+            total += line.to_uppercase().len() + line.replace("user", "u").len()
+        }
+        total += date.find_all(lines).len() + mail.replace_all(lines, "x").len()
+        let mut chars = 0
+        for c in lines { if c.is_alphabetic() { chars += 1 } }
+        total += chars + lines.chars().rev().collect::<String>().len()
+        let data = lines.bytes()
+        total += base64::encode(data).len() + hex::encode(data).len()
+        total += base64::decode(base64::encode(data))?.len()
+        let mut rows: Vec<Vec<String>> = #[]
+        for i in 0..200 { rows.push(#[f"{i}", w[i % 16], f"{i as f64 * 1.5}"]) }
+        total += csv::read(csv::write(rows))?.len()
+        for i in 0..600 { total += f"{i * 7919}".to_i64().unwrap_or(0) % 10 + f"{i as f64 / 3.0}".to_f64().unwrap_or(0.0) as% i64 }
+    }
+    Ok(total)
+}
+
+fn tree(depth: i64) -> Tree { if depth == 0 { Tree::Leaf } else { Tree::Node(tree(depth - 1), depth, tree(depth - 1)) } }
+
+fn count(t: Tree) -> i64 {
+    match t {
+        Tree::Leaf => 1
+        Tree::Node(l, v, r) => count(l) + v % 2 + count(r)
+    }
+}
+
+fn area(s: Shape) -> f64 {
+    match s {
+        Shape::Circle(r) => 3.14159 * r * r
+        Shape::Rect { w, h } => w * h
+        Shape::Group(parts) => parts.map(area).sum()
+    }
+}
+
+fn objects(rounds: i64) -> i64 {
+    let mut total = 0
+    for round in 0..rounds {
+        for _ in 0..4 { total += count(tree(11)) }
+        arena { total += count(tree(12)) }
+        let mut shapes: Vec<Shape> = #[]
+        for i in 0..800 {
+            shapes.push(if i % 3 == 0 { Shape::Group(#[Shape::Circle(1.0), Shape::Rect { w: 2.0, h: i as f64 }]) } else { Shape::Circle(i as f64) })
+        }
+        let twin = shapes
+        shapes[round % 800] = Shape::Circle(0.5)
+        total += area(Shape::Group(shapes)) as% i64 % 100 + twin.len()
+    }
+    total
+}
+
+fn messages(rounds: i64) -> Result<i64, errors::Error> {
+    let sum = sync::MutexCell::new(0)
+    cohort {
+        let tx, rx = channel::<(i64, String)>(64)
+        for worker in 0..6 {
+            let out = tx.clone()
+            spawn(|| {
+                for i in 0..rounds * 400 { out.send((worker + i, "item")) }
+                sum.update(|s| s + 1)
+            })
+        }
+        let mut got = 0
+        while got < rounds * 2400 && let Some((n, name)) = rx.recv() {
+            got += 1
+            if n < 0 { println(name) }
+        }
+    }?
+    Ok(sum.get())
+}
+
+fn files(rounds: i64) -> Result<i64, errors::Error> {
+    let dir = fs::TempDir::new("gos-train")?
+    let path = f"{dir.path()}/lines.txt"
+    let mut total = 0
+    for _ in 0..rounds {
+        let mut out = bufio::Writer::new(fs::File::create(path)?)
+        for i in 0..2000 { out.write(f"line {i} of the file\n")? }
+        out.flush()?
+        for line in bufio::Reader::new(fs::File::open(path)?).lines()? { total += line.len() }
+        total += fs::read_to_string(path)?.len()
+    }
+    Ok(total)
+}
+
+fn answer(r: http::Request) -> Result<http::Response, errors::Error> {
+    match r.path {
+        "/sum" => {
+            let a = r.query_value("a").unwrap_or("").to_i64().unwrap_or(0)
+            let b = r.query_value("b").unwrap_or("").to_i64().unwrap_or(0)
+            Ok(http::Response::text(200, f"{a + b + r.body.trim().to_i64().unwrap_or(0)}"))
+        }
+        "/json" => Ok(http::Response::json(200, json::encode(changed(json::parse(r.body)?))?))
+        _ => Ok(http::Response::text(404, "not found"))
+    }
+}
+
+fn requests(rounds: i64) -> Result<i64, errors::Error> {
+    let server = http::Server::new()
+    server.listen("127.0.0.1:0")?
+    let base = f"http://{server.addr()}"
+    let mut rng = Rng { state: 3 }
+    let people: Vec<Person> = (0..12).map(|i| person(i, &mut rng)).collect()
+    let body = json::encode(people)?
+    let total = sync::MutexCell::new(0)
+    cohort {
+        spawn(|| server.serve(answer))
+        let clients = (0..16).map(|c| spawn(|| {
+            let mut n = 0
+            for i in 0..rounds * 40 {
+                n += http::get(f"{base}/sum?a={i}&b={c}", #[])?.body.len()
+                n += http::post(f"{base}/sum?a=1&b=2", "20", "text/plain")?.body.len()
+                if i % 2 == 0 { n += http::post(f"{base}/json", body, "application/json")?.body.len() }
+            }
+            total.update(|t| t + n)
+            Ok::<(), errors::Error>(())
+        }))
+        for c in clients { c.join()?? }
+        server.shutdown(1000)
+    }?
+    Ok(total.get())
+}
+
+fn main() -> Result<(), errors::Error> {
+    unsafe { __llvm_profile_initialize_file() }
+    println(f"documents {documents(400)?}")
+    println(f"collections {collections(400)}")
+    println(f"text {text(200)?}")
+    println(f"objects {objects(1500)}")
+    println(f"messages {messages(300)?}")
+    println(f"files {files(100)?}")
+    println(f"requests {requests(8)?}")
+    if unsafe { __llvm_profile_write_file() } != 0 { return Err(errors::new("the profile was not written")) }
+    Ok(())
+}

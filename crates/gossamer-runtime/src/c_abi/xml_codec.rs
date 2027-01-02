@@ -496,7 +496,7 @@ pub unsafe extern "C" fn gos_rt_xml_parse(s: *const c_char) -> i128 {
         // SAFETY: `s` is this shim's argument, as `cstr_to_str` requires (C-ABI contract).
         match parse(unsafe { cstr_to_str(s) }) {
             Ok(node) => {
-                let handle = super::json::GosJson::into_raw(node_to_json(&node));
+                let handle = super::json::JsonPlace::into_raw(node_to_json(&node));
                 super::result::gos_rt_result_new(0, handle as i64)
             }
             Err(e) => err_result(&e),
