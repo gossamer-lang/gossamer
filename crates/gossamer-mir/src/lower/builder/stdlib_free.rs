@@ -2291,6 +2291,14 @@ impl<'a> Builder<'a> {
                 "gos_rt_mail_address_list_raw",
                 self.result_string_error_adt_ty(),
             ),
+            "__gos_json_member_count_raw" => (
+                "gos_rt_json_member_count",
+                self.tcx.int_ty(gossamer_types::IntTy::I64),
+            ),
+            "__gos_json_entries_into_raw" => (
+                "gos_rt_json_entries_into",
+                self.tcx.int_ty(gossamer_types::IntTy::I64),
+            ),
             "__gos_bufio_buffer_writes_raw" => (
                 "gos_rt_bufio_buffer_writes_raw",
                 self.result_unit_error_adt_ty(),

@@ -354,11 +354,7 @@ pub(crate) fn builtin_set_remove(args: &[Value]) -> RuntimeResult<Value> {
         return Ok(Value::Bool(false));
     };
     let key = MapKey::from_value(value);
-    let removed = SET_REGISTRY.with(|r| {
-        r.borrow_mut()
-            .get_mut(&id)
-            .and_then(|s| s.shift_remove(&key))
-    });
+    let removed = SET_REGISTRY.with(|r| r.borrow_mut().get_mut(&id).and_then(|s| s.remove(&key)));
     Ok(Value::Bool(removed.is_some()))
 }
 

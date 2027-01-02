@@ -167,8 +167,9 @@ fn every_holder_is_counted(body: &Body, src: Local) -> bool {
             if matches!(*name, "gos_rt_vec_free" | "gos_rt_vec_retain"))
     };
     let mut origin: Option<Place> = None;
+    let mut carrier: Option<Local> = None;
     for block in &body.blocks {
-        for stmt in &block.stmts {
+        for (at, stmt) in block.stmts.iter().enumerate() {
             if !stmt_mentions_local(stmt, src) {
                 continue;
             }
@@ -186,6 +187,20 @@ fn every_holder_is_counted(body: &Body, src: Local) -> bool {
                 {
                     origin = Some(from.clone());
                 }
+                // `if let Some(mut items) = call()`: the carrier gives its payload up where
+                // `src` takes it.
+                Rvalue::CallIntrinsic { name, args }
+                    if *name == "gos_rt_result_payload" && origin.is_none() && carrier.is_none() =>
+                {
+                    let [Operand::Copy(from)] = args.as_slice() else {
+                        return false;
+                    };
+                    if !from.projection.is_empty() || !emptied_next(&block.stmts[at + 1..], from.local)
+                    {
+                        return false;
+                    }
+                    carrier = Some(from.local);
+                }
                 _ => return false,
             }
         }
@@ -200,6 +215,11 @@ fn every_holder_is_counted(body: &Body, src: Local) -> bool {
                 return false;
             }
         }
+    }
+    if let Some(carrier) = carrier {
+        return origin.is_none()
+            && carrier.0 as usize > body.arity as usize
+            && carrier_payload_read_once(body, carrier);
     }
     let Some(origin) = origin else {
         return true;
@@ -227,4 +247,53 @@ fn every_holder_is_counted(body: &Body, src: Local) -> bool {
         }
     }
     moves == 1
+}
+
+/// Whether the next statement of `stmts` that names `carrier` empties it, so it
+/// no longer holds the payload read out of it.
+fn emptied_next(stmts: &[Statement], carrier: Local) -> bool {
+    stmts
+        .iter()
+        .find(|stmt| stmt_mentions_local(stmt, carrier))
+        .is_some_and(|stmt| {
+            matches!(&stmt.kind, StatementKind::Assign { place, rvalue: Rvalue::CallIntrinsic { name, args } }
+                if place.local == carrier
+                    && place.projection.is_empty()
+                    && *name == "gos_rt_result_new"
+                    && matches!(args.as_slice(), [Operand::Const(_), Operand::Const(ConstValue::Int(0))]))
+        })
+}
+
+/// Whether one statement reads `carrier`'s payload and everything else that
+/// names the carrier sets it, tests its variant, or releases what it still
+/// holds.
+fn carrier_payload_read_once(body: &Body, carrier: Local) -> bool {
+    let mut reads = 0;
+    for block in &body.blocks {
+        for stmt in &block.stmts {
+            if !stmt_mentions_local(stmt, carrier) {
+                continue;
+            }
+            let StatementKind::Assign { place, rvalue } = &stmt.kind else {
+                return false;
+            };
+            match rvalue {
+                _ if place.local == carrier && place.projection.is_empty() => {}
+                Rvalue::CallIntrinsic { name, .. } => match *name {
+                    "gos_rt_result_payload" => reads += 1,
+                    "gos_rt_result_disc" | "gos_rt_result_payload_release" => {}
+                    _ => return false,
+                },
+                _ => return false,
+            }
+        }
+        if let Terminator::Call { args, .. } = &block.terminator
+            && args
+                .iter()
+                .any(|arg| matches!(arg, Operand::Copy(p) if p.local == carrier))
+        {
+            return false;
+        }
+    }
+    reads == 1
 }

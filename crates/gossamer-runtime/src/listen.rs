@@ -62,6 +62,61 @@ fn bind_one(addr: SocketAddr) -> io::Result<TcpListener> {
     Ok(socket.into())
 }
 
+/// Opens one more listener on the address `first` listens on. The kernel
+/// then gives each new connection to one of the port's listeners, so threads
+/// that each accept on their own never wait for one another.
+///
+/// `first` was bound alone, which the kernel allows only on a port nothing
+/// listens on, and shares the port from here on. Only this process's user can
+/// join it, and only by asking for a shared port.
+#[cfg(target_os = "linux")]
+pub fn bind_beside(first: socket2::SockRef<'_>) -> io::Result<TcpListener> {
+    use std::os::fd::AsRawFd;
+
+    let addr = first
+        .local_addr()?
+        .as_socket()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "not an internet address"))?;
+    share_port(first.as_raw_fd())?;
+    let socket = socket2::Socket::new(
+        socket2::Domain::for_address(addr),
+        socket2::Type::STREAM,
+        Some(socket2::Protocol::TCP),
+    )?;
+    socket.set_reuse_address(true)?;
+    share_port(socket.as_raw_fd())?;
+    if addr.is_ipv6() {
+        socket.set_only_v6(first.only_v6()?)?;
+    }
+    let _ = socket.set_tcp_nodelay(true);
+    socket.set_nonblocking(true)?;
+    socket.bind(&addr.into())?;
+    socket.listen(LISTEN_BACKLOG)?;
+    Ok(socket.into())
+}
+
+/// Lets the socket `fd` share its port with others that ask the same.
+#[cfg(target_os = "linux")]
+fn share_port(fd: std::os::fd::RawFd) -> io::Result<()> {
+    let on: libc::c_int = 1;
+    // SAFETY: `fd` is open for the call, and `on` outlives it with the size
+    // passed.
+    let set = unsafe {
+        libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_REUSEPORT,
+            (&raw const on).cast(),
+            size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    if set == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::bind_tcp;
@@ -92,6 +147,37 @@ mod tests {
         let _client = std::net::TcpStream::connect(addr).expect("connect");
         let (stream, _) = listener.accept().expect("accept");
         assert!(stream.nodelay().expect("nodelay"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[cfg_attr(miri, ignore)] // opens sockets, which Miri does not model
+    fn listeners_beside_the_first_each_get_connections() {
+        let first = bind_tcp("127.0.0.1:0").expect("bind");
+        let addr = first.local_addr().expect("addr");
+        let others: Vec<_> = (0..3)
+            .map(|_| super::bind_beside(socket2::SockRef::from(&first)).expect("beside"))
+            .collect();
+        first.set_nonblocking(true).expect("nonblocking");
+        let clients: Vec<_> = (0..400)
+            .map(|_| std::net::TcpStream::connect(addr).expect("connect"))
+            .collect();
+        let counts: Vec<usize> = std::iter::once(&first)
+            .chain(&others)
+            .map(|listener| std::iter::from_fn(|| listener.accept().ok()).count())
+            .collect();
+        assert_eq!(counts.iter().sum::<usize>(), clients.len());
+        assert!(counts.iter().all(|count| *count > 0), "{counts:?}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[cfg_attr(miri, ignore)] // opens sockets, which Miri does not model
+    fn a_port_with_several_listeners_still_refuses_a_second_server() {
+        let first = bind_tcp("127.0.0.1:0").expect("bind");
+        let addr = first.local_addr().expect("addr");
+        let _other = super::bind_beside(socket2::SockRef::from(&first)).expect("beside");
+        assert!(bind_tcp(addr).is_err());
     }
 
     #[cfg(target_os = "linux")]

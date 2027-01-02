@@ -10,8 +10,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use thiserror::Error;
 
 pub use document::{Children, ParsedTape, ValueRef};
+pub use order::KeyOrder;
 
 mod document;
+mod order;
 mod scan;
 pub mod typed;
 mod walk;
@@ -302,18 +304,26 @@ pub enum TapeKind {
     Object,
 }
 
-const KINDS: [TapeKind; 10] = [
-    TapeKind::Null,
-    TapeKind::False,
-    TapeKind::True,
-    TapeKind::Int,
-    TapeKind::Uint,
-    TapeKind::Float,
-    TapeKind::Str,
-    TapeKind::StrEscaped,
-    TapeKind::Array,
-    TapeKind::Object,
-];
+impl TapeKind {
+    /// The kind whose discriminant is `bits`. Written as a match so that it
+    /// compiles to `bits` itself, where a table would be a load for every
+    /// node read.
+    #[inline]
+    const fn from_bits(bits: u32) -> Self {
+        match bits {
+            1 => Self::False,
+            2 => Self::True,
+            3 => Self::Int,
+            4 => Self::Uint,
+            5 => Self::Float,
+            6 => Self::Str,
+            7 => Self::StrEscaped,
+            8 => Self::Array,
+            9 => Self::Object,
+            _ => Self::Null,
+        }
+    }
+}
 
 /// Bits of [`TapeNode`]'s packed word that hold a value's byte length; the
 /// kind sits above them.
@@ -355,12 +365,14 @@ impl TapeNode {
 
     /// What the value is.
     #[must_use]
+    #[inline]
     pub fn kind(&self) -> TapeKind {
-        KINDS[(self.packed >> LEN_BITS) as usize]
+        TapeKind::from_bits(self.packed >> LEN_BITS)
     }
 
     /// Offset just past the value's last byte.
     #[must_use]
+    #[inline]
     pub fn end(&self) -> u32 {
         self.start + (self.packed & ((1 << LEN_BITS) - 1))
     }
@@ -386,6 +398,9 @@ pub struct Tape {
     pub objects: Vec<u32>,
     /// The index of every array node, ascending.
     pub arrays: Vec<u32>,
+    /// Every object's keys in order, when the document was read by a parse
+    /// that found no object repeating one.
+    pub order: Option<KeyOrder>,
 }
 
 impl Tape {
@@ -572,21 +587,37 @@ pub fn parse_to_tape(
     bytes: &[u8],
     duplicates: DuplicateKeys,
 ) -> Result<(&str, Option<Tape>), Error> {
+    // A document over the size cap is refused as that, whatever its bytes.
     check_size(bytes)?;
     let source = utf8_source(bytes)?;
+    parse_str_to_tape(source, duplicates).map(|tape| (source, tape))
+}
+
+/// [`parse_to_tape`] for a document already known to be UTF-8.
+///
+/// # Errors
+///
+/// The error [`validate`] reports, apart from an encoding one, or a repeated
+/// key with its position.
+pub fn parse_str_to_tape(source: &str, duplicates: DuplicateKeys) -> Result<Option<Tape>, Error> {
+    check_size(source.as_bytes())?;
     if source.len() > TAPE_MAX_LEN {
         validate_source_with(source, None, duplicates)?;
-        return Ok((source, None));
+        return Ok(None);
     }
-    let tape = tape_of(source)?;
-    if duplicates == DuplicateKeys::Error
-        && let Some((key, at)) = tape_duplicate_key(source, &tape)
-    {
-        let mut parser = Parser::new(source);
-        parser.cursor = at;
-        return Err(parser.error(format!("duplicate key `{key}`")));
+    let mut tape = tape_of(source)?;
+    if duplicates == DuplicateKeys::Error {
+        tape.order = KeyOrder::of(source, &tape);
+        // Without an order some key repeats, and the error names the first.
+        if tape.order.is_none()
+            && let Some((key, at)) = tape_duplicate_key(source, &tape)
+        {
+            let mut parser = Parser::new(source);
+            parser.cursor = at;
+            return Err(parser.error(format!("duplicate key `{key}`")));
+        }
     }
-    Ok((source, Some(tape)))
+    Ok(Some(tape))
 }
 
 /// [`validate_to_tape`] for a document already known to be UTF-8: its tape,
@@ -625,6 +656,7 @@ fn checked_tape(source: &str, capacity: usize) -> Result<Tape, Error> {
         nodes: Vec::with_capacity(capacity),
         objects: Vec::new(),
         arrays: Vec::new(),
+        order: None,
     });
     parser.skip_whitespace();
     parser.check_value()?;
@@ -656,6 +688,63 @@ fn tape_bound(bytes: &[u8]) -> usize {
 /// quotes, with its escapes resolved.
 #[must_use]
 pub fn unescape_string(raw: &str) -> String {
+    unescape_checked(raw).unwrap_or_else(|| unescape_by_chars(raw))
+}
+
+/// The value of four hex digits at the start of `bytes`.
+fn hex4(bytes: &[u8]) -> Option<u32> {
+    let digits = bytes.first_chunk::<4>()?;
+    digits.iter().try_fold(0, |value, &digit| {
+        Some(value << 4 | char::from(digit).to_digit(16)?)
+    })
+}
+
+/// [`unescape_string`] for a span spelled as a checked document spells one:
+/// every escape is one JSON defines, with four hex digits after each `u`.
+/// `None` for any other span.
+fn unescape_checked(raw: &str) -> Option<String> {
+    let bytes = raw.as_bytes();
+    let mut out = String::with_capacity(raw.len());
+    let mut at = 0;
+    while let Some(run) = bytes[at..].iter().position(|&b| b == b'\\') {
+        // A backslash is ASCII, so it never falls inside a character.
+        out.push_str(&raw[at..at + run]);
+        at += run + 1;
+        let resolved = match *bytes.get(at)? {
+            b'n' => '\n',
+            b't' => '\t',
+            b'r' => '\r',
+            b'b' => '\u{0008}',
+            b'f' => '\u{000c}',
+            b'"' => '"',
+            b'\\' => '\\',
+            b'/' => '/',
+            b'u' => {
+                let cp = hex4(&bytes[at + 1..])?;
+                at += 4;
+                let scalar = if (0xD800..=0xDBFF).contains(&cp) {
+                    if bytes.get(at + 1..at + 3)? != b"\\u" {
+                        return None;
+                    }
+                    let lo = hex4(&bytes[at + 3..])?;
+                    at += 6;
+                    0x10000 + (((cp - 0xD800) << 10) | (lo.wrapping_sub(0xDC00) & 0x3FF))
+                } else {
+                    cp
+                };
+                char::from_u32(scalar).unwrap_or(char::REPLACEMENT_CHARACTER)
+            }
+            _ => return None,
+        };
+        out.push(resolved);
+        at += 1;
+    }
+    out.push_str(&raw[at..]);
+    Some(out)
+}
+
+/// [`unescape_string`] read a character at a time, for any span.
+fn unescape_by_chars(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut chars = raw.chars();
     while let Some(c) = chars.next() {
@@ -1369,6 +1458,36 @@ impl Parser<'_> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn escapes_resolve_the_same_read_by_bytes_or_by_characters() {
+        for raw in [
+            r"plain",
+            r"a\nb\tc\rd\be\ff",
+            r#"q\"uote \\ slash \/"#,
+            r"\u0041rena \u00e9 \u0395\u03bb",
+            r"\ud83d\ude80 and \ud83d\udc4d\ud83c\udffd",
+            r"\u0000 \u001f \u2028",
+            "Z\u{fc}rich \u{1f680} \\u00fc",
+            r"lone \ud83d tail",
+            r"\ud83d\u0041",
+            r"short \u12",
+            r"bad \uZZZZ",
+            r"odd \q",
+            "ends \\",
+            "",
+        ] {
+            let by_chars = super::unescape_by_chars(raw);
+            assert_eq!(super::unescape_string(raw), by_chars, "{raw}");
+            if let Some(checked) = super::unescape_checked(raw) {
+                assert_eq!(checked, by_chars, "{raw}");
+            }
+        }
+        assert_eq!(
+            super::unescape_checked(r"\u0041rena").as_deref(),
+            Some("Arena")
+        );
+    }
+
     use super::{
         DuplicateKeys, TapeKind, Value, integral_i64, integral_u64, parse, parse_to_tape,
         parse_with, tape_bound, validate_to_tape,

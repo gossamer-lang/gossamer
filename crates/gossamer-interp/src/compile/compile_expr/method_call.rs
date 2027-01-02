@@ -676,7 +676,7 @@ impl<'tcx> FnBuilder<'tcx> {
                     self.impl_methods
                         .contains(&format!("{type_name}::{}", name.name))
                 })
-            || (self.ty_is_unresolved(receiver.ty) && self.sole_impl_method(&name.name).is_some());
+            || (self.ty_is_unresolved(receiver.ty) && self.some_impl_declares(&name.name));
         let pending = self.lower_args(args, true, None, &mut takes, |this, i, arg| {
             let reg = this.compile_expr(arg)?;
             Ok(if (stores && i + 1 == args.len()) || program_method {
@@ -824,34 +824,14 @@ impl<'tcx> FnBuilder<'tcx> {
             // declaring `len` take every `len` call on a string.
             _ if !self.ty_is_unresolved(resolved_receiver_ty) => None,
             // An open receiver - a type parameter, an inference variable -
-            // has no recorded owner, because one body serves every
-            // instantiation. The name is all there is to bind to.
+            // stands for any type, so the value in hand picks the body: its
+            // type's own, the trait's default, or the builtin every value
+            // answers.
             _ => self
                 .impl_target_names(resolved_receiver_ty)
                 .into_iter()
                 .map(|type_name| format!("{type_name}::{}", name.name))
-                .find(|qualified| self.fn_param_tys.contains_key(qualified))
-                // A payload binding extracted from a generic enum keeps an
-                // unresolved type, which is exactly the receiver of a
-                // recursive method's inner call. One `impl` declaring the
-                // name settles it without a type: there is nothing else the
-                // call could reach. A receiver whose type *is* known owns its
-                // method surface, so the guess is confined to receivers whose
-                // type is genuinely open.
-                .or_else(|| {
-                    // A receiver bound by a trait reaches the method through
-                    // that trait, so the value in hand picks the body: its
-                    // type's own or the trait's default, never another
-                    // type's method of the same name.
-                    let through_bound = bound_trait.is_some()
-                        && matches!(
-                            self.tcx.kind(resolved_receiver_ty),
-                            Some(TyKind::Param { .. })
-                        );
-                    (self.ty_is_unresolved(resolved_receiver_ty) && !through_bound)
-                        .then(|| self.sole_impl_method(&name.name))
-                        .flatten()
-                }),
+                .find(|qualified| self.fn_param_tys.contains_key(qualified)),
         };
         let dispatch_name = if is_map_pop {
             "Map::pop"

@@ -433,6 +433,48 @@ jobs:
             -p gossamer-coro -p gossamer-std -p gossamer-pkg \
             -p gossamer-ws -- --nocapture
 
+  # The release builds the Linux x86-64 runtime archives with this script.
+  runtime-profile:
+    name: Runtime archive from a profile (${{ matrix.target }})
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            archive_var: GOS_RUNTIME_LIB
+            link: --dynamic
+          - target: x86_64-unknown-linux-musl
+            archive_var: GOS_RUNTIME_LIB_X86_64_UNKNOWN_LINUX_MUSL
+            link: --target x86_64-unknown-linux-musl
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.95.0
+        with:
+          targets: ${{ matrix.target }}
+          components: llvm-tools
+      - uses: ./.github/actions/install-llvm
+      - run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - name: Build gos
+        run: cargo build --bin gos
+      - name: Record the profile and build the archive
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+        run: |
+          scripts/runtime-profile/record.sh ${{ matrix.target }} \
+            "$RUNNER_TEMP/runtime.a" target/debug/gos
+      - name: A program linked to it prints what the VM prints
+        run: |
+          program=json_changed_in_place
+          source=feature-testing-examples/$program.gos
+          target/debug/gos run "$source" > "$RUNNER_TEMP/vm.txt"
+          env ${{ matrix.archive_var }}="$RUNNER_TEMP/runtime.a" \
+            target/debug/gos build --release ${{ matrix.link }} \
+            --out-dir "$RUNNER_TEMP/program" "$source"
+          "$RUNNER_TEMP/program/$program" > "$RUNNER_TEMP/native.txt"
+          diff "$RUNNER_TEMP/vm.txt" "$RUNNER_TEMP/native.txt"
+
   musl-build:
     name: Musl build check
     runs-on: ubuntu-latest

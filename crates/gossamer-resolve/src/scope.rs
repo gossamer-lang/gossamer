@@ -395,6 +395,8 @@ const PRELUDE_VALUES: &[&str] = &[
     "__gos_mail_address_raw",
     "__gos_mail_address_list_raw",
     "__gos_bufio_buffer_writes_raw",
+    "__gos_json_member_count_raw",
+    "__gos_json_entries_into_raw",
     "__gos_fs_read_dir_names_raw",
     "__gos_fs_read_dir_raw",
     "__gos_fs_walk_dir_raw",

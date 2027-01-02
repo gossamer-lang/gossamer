@@ -35,8 +35,8 @@ type AggregateTable = OrdTable<Box<[u8]>, Box<[u8]>>;
 // slot bytes.
 //
 // A `Set` traverses in no particular order: the tables keep the order
-// elements were added, which every tier reproduces, and no program may
-// rely on it. A `BTreeSet` sorts, and carries `ordered` to say so.
+// elements were added until one is removed, when the last takes its place.
+// Every tier reproduces that order, and no program may rely on it. A `BTreeSet` sorts, and carries `ordered` to say so.
 // ---------------------------------------------------------------
 
 /// A set's elements and how they read; the part of a set its copies share.
@@ -664,7 +664,7 @@ pub unsafe extern "C" fn gos_rt_set_remove(s: *mut GosSet, key: *const c_char) -
         let k: &str = unsafe { std::str::from_utf8_unchecked(bytes) };
         // SAFETY: `s` is a handle from compiled code, checked non-null above and live for the whole call.
         let s = unsafe { &mut *s };
-        i64::from(s.inner.shift_remove(k).is_some())
+        i64::from(s.inner.remove(k).is_some())
     })
 }
 
@@ -703,7 +703,7 @@ pub unsafe extern "C" fn gos_rt_set_remove_i64(s: *mut GosSet, key: i64) -> i64 
         }
         // SAFETY: `s` is a handle from compiled code, checked non-null above and live for the whole call.
         let s = unsafe { &mut *s };
-        i64::from(s.i64_inner.shift_remove(&key).is_some())
+        i64::from(s.i64_inner.remove(&key).is_some())
     })
 }
 
@@ -1282,7 +1282,7 @@ pub unsafe extern "C" fn gos_rt_set_remove_skey(
         }
         // SAFETY: `s` is a handle from compiled code, checked non-null above and live for the whole call.
         let s = unsafe { &mut *s };
-        match s.struct_inner.shift_remove(canonical.as_slice()) {
+        match s.struct_inner.remove(canonical.as_slice()) {
             Some(slots) => {
                 // SAFETY: `slots` left the set with the shares the set held, which go back here.
                 unsafe { s.release_element(&slots) };
@@ -1633,7 +1633,7 @@ pub unsafe extern "C" fn gos_rt_set_remove_ekey(
         }
         // SAFETY: `s` is a handle from compiled code, checked non-null above and live for the whole call.
         let s = unsafe { &mut *s };
-        match s.struct_inner.shift_remove(key.as_slice()) {
+        match s.struct_inner.remove(key.as_slice()) {
             Some(slots) => {
                 // SAFETY: `slots` left the set with the share the set held, which goes back here.
                 unsafe { s.release_element(&slots) };

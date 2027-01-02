@@ -810,7 +810,8 @@ impl TypeChecker<'_> {
             FrozenReceiver::Reads(ty) => ty,
         };
         let receiver_ty = self.window_receiver_ty(receiver, receiver_ty, method, args);
-        self.note_receiver_owner(call_id, receiver_ty, method);
+        let filled = self.note_receiver_owner((call_id, call_span), receiver_ty, method, args);
+        let args = filled.as_deref().unwrap_or(args);
         if method == "par_chunks_mut" {
             self.check_chunk_receiver(receiver, receiver_ty, args);
         }
@@ -1374,8 +1375,6 @@ impl TypeChecker<'_> {
         }
     }
 
-    /// Records the owner of each method call on a numeric literal, once
-    /// defaulting has given the literal its type.
     /// The bound of type parameter `param` that declares `method`, by the
     /// name the bound is written with.
     fn bound_declaring(&self, param: Ty, method: &str) -> Option<String> {
@@ -1394,23 +1393,48 @@ impl TypeChecker<'_> {
 
     /// Records, for a call the named-argument rewrite waits on, the type
     /// `receiver_ty` names, or the bound trait declaring `method` for a
-    /// type-parameter receiver, by its declared name.
-    fn note_receiver_owner(&mut self, call_id: NodeId, receiver_ty: Ty, method: &str) {
+    /// type-parameter receiver, by its declared name; a type with no name to
+    /// declare an `impl` under is the empty name. Answers the arguments with
+    /// an untyped one for each the call leaves out, so the call has the type
+    /// its method declares.
+    fn note_receiver_owner(
+        &mut self,
+        (call_id, span): (NodeId, Span),
+        receiver_ty: Ty,
+        method: &str,
+        args: &[Expr],
+    ) -> Option<Vec<Expr>> {
         if !self.receiver_owner_watch.contains(&call_id) {
-            return;
+            return None;
         }
         let resolved = self.peel_refs(self.infer.resolve(self.tcx, receiver_ty));
-        let owner = if matches!(self.tcx.kind(resolved), Some(TyKind::Param { .. })) {
-            self.bound_declaring(resolved, method)
-        } else {
-            self.impl_owner_of(resolved)
-        };
-        if let Some(owner) = owner {
-            let head = owner.rsplit("::").next().unwrap_or(&owner).to_string();
-            self.receiver_owners.insert(call_id, head);
-        }
+        let owner = match self.tcx.kind(resolved) {
+            // A number's width is settled after the bodies are checked.
+            Some(TyKind::Var(_)) if self.infer.is_integer_constrained_var(self.tcx, resolved) => {
+                Some("i64".to_string())
+            }
+            Some(TyKind::Var(_)) if self.infer.is_float_literal_var(self.tcx, resolved) => {
+                Some("f64".to_string())
+            }
+            None | Some(TyKind::Var(_) | TyKind::Error) => None,
+            Some(TyKind::Param { .. }) => self.bound_declaring(resolved, method),
+            Some(_) => Some(self.impl_owner_of(resolved).unwrap_or_default()),
+        }?;
+        let head = owner.rsplit("::").next().unwrap_or(&owner).to_string();
+        self.receiver_owners.insert(call_id, head);
+        let declared = *self.method_arities.get(&(owner, method.to_string()))?;
+        let pipe_extra = usize::from(self.pipe_stage_callees.contains(&call_id));
+        let missing = declared.checked_sub(args.len() + pipe_extra)?;
+        let mut filled = args.to_vec();
+        filled.resize(
+            args.len() + missing,
+            Expr::new(NodeId::DUMMY, span, ExprKind::Error),
+        );
+        Some(filled)
     }
 
+    /// Records the owner of each method call on a numeric literal, once
+    /// defaulting has given the literal its type.
     pub(super) fn record_deferred_method_owners(&mut self) {
         for (call_id, receiver_ty, method) in std::mem::take(&mut self.deferred_method_owners) {
             let resolved = self.deep_resolve(receiver_ty);

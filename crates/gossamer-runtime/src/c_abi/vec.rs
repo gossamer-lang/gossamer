@@ -3742,7 +3742,7 @@ impl<'a> VecView<'a> {
     }
 
     /// Every element as the word its slot holds.
-    pub(crate) fn words(self) -> impl Iterator<Item = i64> + 'a {
+    pub(crate) fn words(self) -> impl Iterator<Item = i64> + Clone + 'a {
         let width = self.width();
         let kind = self.header.elem_kind;
         let zero_width = if width == 0 { self.len() } else { 0 };

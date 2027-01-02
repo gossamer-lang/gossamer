@@ -620,3 +620,26 @@ fn a_json_update_of_a_value_read_again_copies_it() {
     assert_eq!(count_calls(f, "gos_rt_json_set_take"), 0);
     assert_eq!(count_calls(f, "gos_rt_json_set"), 2);
 }
+
+const TURNED: &str = "use std::encoding::json\n\
+fn turned(v: json::Value) -> json::Value {\n if let Some(mut items) = json::as_array(v) {\n  \
+items.reverse()\n  return json::Value::Array(items)\n }\n v\n}\n\
+fn kept(v: json::Value) -> i64 {\n let list = json::as_array(v)\n let mut n = 0\n \
+if let Some(mut items) = list {\n  items.reverse()\n  n += items.len()\n }\n \
+if let Some(items) = list { n += items.len() }\n n\n}\n";
+
+#[test]
+fn a_list_taken_out_of_a_call_answer_is_changed_where_it_lies() {
+    let (bodies, _) = lower(TURNED);
+    let turned = body(&bodies, "turned");
+    assert_eq!(count_calls(turned, "gos_rt_vec_clone"), 0);
+    assert_eq!(count_calls(turned, "gos_rt_vec_own_field"), 1);
+}
+
+#[test]
+fn a_list_its_option_still_holds_is_copied_before_it_changes() {
+    let (bodies, _) = lower(TURNED);
+    let kept = body(&bodies, "kept");
+    assert_eq!(count_calls(kept, "gos_rt_vec_clone"), 1);
+    assert_eq!(count_calls(kept, "gos_rt_vec_own_field"), 0);
+}

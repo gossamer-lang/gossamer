@@ -3,10 +3,6 @@
 use super::*;
 
 impl<'tcx> FnBuilder<'tcx> {
-    /// The single `Type::method` key matching bare `method`, when exactly
-    /// one `impl` in the program declares it. Two or more is genuinely
-    /// ambiguous without the receiver's type, so the caller keeps the
-    /// by-name dispatch.
     /// `xs.join(sep)` where an element, or a value inside one, supplies its own
     /// rendering: the elements travel to the runtime marked with the functions
     /// that render them.
@@ -134,32 +130,14 @@ impl<'tcx> FnBuilder<'tcx> {
                 .any(|part| self.ty_contains_user_rendering(part, method))
     }
 
-    /// The single `Type::method` key matching bare `method`, when exactly
-    /// one `impl` in the program declares it. Two or more is genuinely
-    /// ambiguous without the receiver's type, so the caller keeps the
-    /// by-name dispatch.
-    pub(super) fn sole_impl_method(&self, method: &str) -> Option<String> {
+    /// Whether some `impl` in the program declares `method`. Only a method
+    /// answers a method call, and a module's free function is filed under
+    /// `module::name` too.
+    pub(super) fn some_impl_declares(&self, method: &str) -> bool {
         let suffix = format!("::{method}");
-        let mut found: Option<&String> = None;
-        for key in self.fn_param_tys.keys() {
-            if !key.ends_with(&suffix) {
-                continue;
-            }
-            // Only a method answers a method call. A module's free function
-            // is filed under `module::name` too, and binding one here would
-            // hand `value.name(..)` to a function that never took a receiver.
-            if !self.impl_methods.contains(key.as_str()) {
-                continue;
-            }
-            // `mod::Type::method` and `Type::method` name one method.
-            if found.is_some_and(|prev| !prev.ends_with(key.as_str()) && !key.ends_with(prev)) {
-                return None;
-            }
-            if found.is_none_or(|prev| key.len() < prev.len()) {
-                found = Some(key);
-            }
-        }
-        found.cloned()
+        self.fn_param_tys
+            .keys()
+            .any(|key| key.ends_with(&suffix) && self.impl_methods.contains(key.as_str()))
     }
 
     pub(super) fn callee_param_tys(&self, callee: &HirExpr) -> Option<Vec<Ty>> {

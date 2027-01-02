@@ -157,6 +157,11 @@ pub(crate) fn install_fs_extras(globals: &mut Vec<(&'static str, Value)>) {
             q,
             crate::builtins::builtin_pub(q, builtin_fs_disk_space_raw),
         ));
+        // `json::entries` reads the object through `keys` and `get` here.
+        let q = "__gos_json_member_count_raw";
+        globals.push((q, crate::builtins::builtin_pub(q, |_| Ok(Value::Int(-1)))));
+        let q = "__gos_json_entries_into_raw";
+        globals.push((q, crate::builtins::builtin_pub(q, |_| Ok(Value::Int(-1)))));
         let q = "__gos_bufio_buffer_writes_raw";
         globals.push((
             q,

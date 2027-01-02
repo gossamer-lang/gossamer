@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.94.13 - Faster native programs, HTTP accepts, and JSON documents
+
+- Native programs on Linux x86-64 run standard library code faster, most of all regular expressions, JSON, maps, and string-heavy work.
+- On Linux aarch64 and macOS, `gos build` links a runtime built with link-time optimization, as it already did for `--dynamic` programs on Linux x86-64.
+- On Linux, an HTTP server accepts new connections on every worker thread at once. Before, at most four threads took turns.
+- Parsing, reading, changing, and encoding a `json::Value` is faster, and so is changing a list taken from `json::as_array` or `json::entries`.
+- Removing an element from a `Set` takes the same time whatever the set's size. Before, each removal took longer the larger the set was.
+- `regex::compile(r"\d+")`, `sql::statement(r#".."#)`, and the template of `format` and `println` accept raw strings.
+- Fixed: an enum that holds itself through both a `Vec` and a `Map` crashed `gos build`.
+- Fixed: `gos build` rejected comparing a `Result<(), E>` or `Option<()>` with `==`.
+- Fixed: in `gos run`, `x.to_string()` in a generic function could call the `to_string` of an unrelated type. `collect::<String>()` failed the same way in a program that used `json::DuplicateKeys`.
+- Fixed: a method with a default argument changed calls to other types' methods of the same name. A type with `push(line, loud: bool = false)` broke every `list.push(x)` in the program, and `list.reverse()` was an error in programs that use Wings.
+- Fixed: chained calls such as `a.step(1).step(2)` were rejected when `step` has a default argument and another type also has a `step`.
+- Fixed: `gos check` accepted a call to a generic decode function with a type that lacks a trait the function requires. It is now an error.
+- Fixed: several `gos fetch` commands at once could fail when they needed the same git dependency.
+- Fixed: `gos build` kept the old program after `GOS_RUNTIME_LIB_<TARGET>` named a different runtime.
+
 ## 0.94.12 - Faster release builds
 
 - Release builds run checked arithmetic and index checks faster in functions that build a list or a string. Since 0.94.10 each check prepared its panic's details even when it passed.

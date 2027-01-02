@@ -471,6 +471,16 @@ fn trait_bounds_are_authoritative() {
                 Expect::Reject("GT0017"),
             ),
             (
+                "a function that decodes its parameter keeps the parameter's bounds",
+                "use std::{encoding::json, errors}\nstruct P { id: i64 }\nfn read<T: Default>(s: String) -> Result<T, errors::Error> {\n    if s == \"\" { return Ok(T::default()) }\n    json::decode::<T>(s)\n}\nfn again<T: Default>(s: String) -> Result<T, errors::Error> { read::<T>(s) }\nfn main() { println(f\"{again::<P>(\"\"):?}\") }\n",
+                Expect::Reject("GT0017"),
+            ),
+            (
+                "a function that decodes its parameter takes a type with its bounds",
+                "use std::{encoding::json, errors}\n#[derive(Default)]\nstruct P { id: i64 }\nfn read<T>(s: String) -> Result<T, errors::Error> where T: Default {\n    if s == \"\" { return Ok(T::default()) }\n    json::decode::<T>(s)\n}\nfn again<T: Default>(s: String) -> Result<T, errors::Error> { read::<T>(s) }\nfn main() { println(f\"{again::<P>(\"\"):?}\") }\n",
+                Expect::Accept,
+            ),
+            (
                 "a method no bound declares is rejected",
                 "trait Sh { fn a(&self) -> i64 }\nstruct R {}\nimpl Sh for R { fn a(&self) -> i64 { 1 } }\nfn apply<T: Sh>(x: T) -> i64 { x.zzz() }\nfn main() { println(\"{}\", apply(R{})) }\n",
                 Expect::Reject("GT0056"),

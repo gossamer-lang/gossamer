@@ -86,7 +86,7 @@ pub unsafe extern "C" fn gos_rt_toml_parse(s: *const c_char) -> i128 {
         };
         match toml::from_str::<toml::Value>(text) {
             Ok(value) => {
-                let handle = crate::c_abi::json::GosJson::into_raw(
+                let handle = crate::c_abi::json::JsonPlace::into_raw(
                     crate::codec::json_convert::toml_value_to_json(&value),
                 );
                 gos_rt_result_new(0, handle as i64)

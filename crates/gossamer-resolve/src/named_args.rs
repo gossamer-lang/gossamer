@@ -10,7 +10,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use gossamer_ast::visitor::{VisitorMut, walk_expr_mut, walk_item_mut};
 use gossamer_ast::{
@@ -128,8 +128,8 @@ enum Slot {
     Default(usize),
 }
 
-/// A method call whose name several types declare with different
-/// parameters, left as written until the receiver's type is known.
+/// A method call with labelled or omitted arguments, left as written until
+/// the receiver's type is known.
 #[derive(Debug, Clone)]
 pub struct DeferredMethodCall {
     /// The call expression's node id.
@@ -187,6 +187,7 @@ pub fn resolve_named_arguments(
         ids: &mut ids,
         diagnostics,
         receiver: None,
+        settle_all: false,
         deferred: Vec::new(),
         std_params: Some(std_params),
         module: Vec::new(),
@@ -200,14 +201,17 @@ pub fn resolve_named_arguments(
 
 /// Rewrites each deferred method call against the parameters of the type
 /// its receiver turned out to have. `receiver` answers, for a call, the
-/// name of that type, or of the trait bounding a type-parameter receiver; a
-/// call it has no answer for is reported as ambiguous.
+/// name of that type, or of the trait bounding a type-parameter receiver, and
+/// the empty name for a built-in type no `impl` names. A call it has no answer
+/// for is returned to wait for another round, or settled here with what is
+/// known when `settle_all` is set.
 pub fn resolve_deferred_method_arguments(
     sf: &mut SourceFile,
     resolutions: &mut Resolutions,
     deferred: Vec<DeferredMethodCall>,
     receiver: &dyn Fn(NodeId) -> Option<String>,
-) -> Vec<ResolveDiagnostic> {
+    settle_all: bool,
+) -> (Vec<ResolveDiagnostic>, Vec<DeferredMethodCall>) {
     let signatures = SignatureTable::of(sf, resolutions);
     let labels = deferred
         .into_iter()
@@ -224,14 +228,16 @@ pub fn resolve_deferred_method_arguments(
         ids: &mut ids,
         diagnostics: Vec::new(),
         receiver: Some(receiver),
+        settle_all,
         deferred: Vec::new(),
         std_params: None,
         module: Vec::new(),
     };
     pass.visit_source_file(sf);
     let diagnostics = std::mem::take(&mut pass.diagnostics);
+    let waiting = std::mem::take(&mut pass.deferred);
     sf.next_node_id = ids.issued();
-    diagnostics
+    (diagnostics, waiting)
 }
 
 /// Every callee's parameters, indexed both ways a call site can reach one.
@@ -244,11 +250,14 @@ struct SignatureTable {
     /// `impl` item carries no node id, so a path like `Point::new` is
     /// matched on the spelling of its qualifier instead of a definition.
     associated: HashMap<(String, String), Signature>,
-    /// The same declarations by name alone. A method call's receiver type
-    /// is not known until type checking, so `x.m(name: v)` is rewritten
-    /// only when every declaration of that name would rewrite it
-    /// identically.
+    /// The methods by name alone, each with its owner. A method call's
+    /// receiver type is not known until type checking, and a built-in type may
+    /// answer the name too, so a call these would change waits for it.
     methods: HashMap<String, Vec<(String, Signature)>>,
+    /// The types and traits the program declares.
+    declared: HashSet<String>,
+    /// The traits each type implements, whose provided methods it answers.
+    implements: HashMap<String, Vec<String>>,
 }
 
 impl SignatureTable {
@@ -297,8 +306,27 @@ impl SignatureTable {
                     }
                 }
             }
+            ItemKind::Struct(decl) => {
+                self.declared.insert(decl.name.name.clone());
+            }
+            ItemKind::Enum(decl) => {
+                self.declared.insert(decl.name.name.clone());
+            }
+            ItemKind::TypeAlias(decl) => {
+                self.declared.insert(decl.name.name.clone());
+            }
             ItemKind::Impl(decl) => {
                 let owner = type_head_name(&decl.self_ty);
+                if let Some(segment) = decl
+                    .trait_ref
+                    .as_ref()
+                    .and_then(|bound| bound.path.segments.last())
+                {
+                    self.implements
+                        .entry(owner.clone())
+                        .or_default()
+                        .push(segment.name.name.clone());
+                }
                 for inner in &decl.items {
                     if let ImplItem::Fn(fn_decl) = inner {
                         self.record_associated(&owner, fn_decl, resolutions);
@@ -306,6 +334,7 @@ impl SignatureTable {
                 }
             }
             ItemKind::Trait(decl) => {
+                self.declared.insert(decl.name.name.clone());
                 for inner in &decl.items {
                     if let TraitItem::Fn(fn_decl) = inner {
                         self.record_associated(&decl.name.name, fn_decl, resolutions);
@@ -314,6 +343,31 @@ impl SignatureTable {
             }
             _ => {}
         }
+    }
+
+    /// The declarations of `method` a receiver of type `owner` reaches: its
+    /// own, or those of the traits it implements.
+    fn reached_from(&self, owner: &str, method: &str) -> Vec<&Signature> {
+        let Some(candidates) = self.methods.get(method) else {
+            return Vec::new();
+        };
+        let of = |name: &str| {
+            candidates
+                .iter()
+                .filter(|(candidate, _)| candidate == name)
+                .map(|(_, sig)| sig)
+                .collect::<Vec<_>>()
+        };
+        let own = of(owner);
+        if !own.is_empty() {
+            return own;
+        }
+        self.implements
+            .get(owner)
+            .into_iter()
+            .flatten()
+            .flat_map(|provider| of(provider))
+            .collect()
     }
 }
 
@@ -394,6 +448,9 @@ struct Rewrite<'a> {
     /// The receiver's type for each deferred method call, once checked.
     /// `None` on the first pass, which defers those calls instead.
     receiver: Option<&'a dyn Fn(NodeId) -> Option<String>>,
+    /// Whether a call whose receiver is still unknown is settled now rather
+    /// than left for another round.
+    settle_all: bool,
     deferred: Vec<DeferredMethodCall>,
     /// A standard-library callee's parameters, by its path.
     std_params: Option<StdParams<'a>>,
@@ -504,94 +561,87 @@ impl Rewrite<'_> {
                 self.unsupported_target(written, &describe_path(path), span)
             }
             ExprKind::MethodCall { name, args, .. } => {
-                let candidates = self.signatures.methods.get(&name.name)?;
-                let (first_owner, first) = candidates.first()?;
-                // The receiver's type is settled during type checking, after
-                // this pass. Rewriting is safe only when every declaration of
-                // the name would produce the same positional call.
-                let Some((other_owner, _)) = candidates
-                    .iter()
-                    .find(|(_, sig)| !sig.rewrites_same_as(first))
-                else {
-                    return Some(first.clone());
-                };
-                // Declarations disagree. A call that already supplies every
-                // argument by position needs no rewrite, so it is left alone
-                // and the checker resolves the receiver as usual. Any
-                // declaration the call could be filling is enough: the
-                // candidates are indexed by name alone, so unrelated types
-                // that happen to share a method name appear here, and
-                // matching only the first would reject `c.get(2)` because
-                // some other type's `get` takes two.
-                // A declaration whose trailing defaults this call would fill
-                // makes the rewrite depend on the receiver, even when another
-                // type's method of the name takes exactly these arguments.
-                let fills_defaults = |sig: &Signature| {
-                    args.len() < sig.names.len()
-                        && sig.defaults[args.len()..].iter().all(Option::is_some)
-                };
-                if written.is_empty()
-                    && candidates
-                        .iter()
-                        .any(|(_, sig)| args.len() == sig.names.len())
-                    && !candidates.iter().any(|(_, sig)| fills_defaults(sig))
-                {
-                    return None;
-                }
-                // Otherwise the receiver's type picks the declaration, so the
-                // call waits for the checker to say what that type is.
-                let Some(receiver) = self.receiver else {
-                    self.deferred.push(DeferredMethodCall {
-                        call: expr.id,
-                        written: written.to_vec(),
-                    });
-                    return None;
-                };
-                let Some(owner) = receiver(expr.id) else {
-                    // A receiver of no program type (a std handle such as the
-                    // `JoinHandle` a `spawn` answers) declares none of these,
-                    // so a call naming no argument has nothing to rewrite.
-                    if written.is_empty() {
-                        return None;
-                    }
-                    self.diagnostics.push(ResolveDiagnostic::new(
-                        ResolveError::AmbiguousNamedArgument {
-                            method: name.name.clone(),
-                            first: first_owner.clone(),
-                            second: other_owner.clone(),
-                        },
-                        span,
-                    ));
-                    return None;
-                };
-                {
-                    let mut own = candidates
-                        .iter()
-                        .filter(|(candidate, _)| *candidate == owner)
-                        .map(|(_, sig)| sig)
-                        .peekable();
-                    // A receiver of a type that declares none of them (an
-                    // `AtomicI64`'s `load`) calls its own method, which this
-                    // pass has nothing to rewrite for.
-                    own.peek()?;
-                    if let Some(sig) = own.next()
-                        && own.all(|other| other.rewrites_same_as(sig))
-                    {
-                        return Some(sig.clone());
-                    }
-                }
-                self.diagnostics.push(ResolveDiagnostic::new(
-                    ResolveError::AmbiguousNamedArgument {
-                        method: name.name.clone(),
-                        first: first_owner.clone(),
-                        second: other_owner.clone(),
-                    },
-                    span,
-                ));
-                None
+                self.method_signature(expr.id, &name.name, args.len(), written, span)
             }
             _ => None,
         }
+    }
+
+    /// The parameters the method call `call` fills, or `None` when it needs no
+    /// rewrite or has to wait for its receiver's type.
+    fn method_signature(
+        &mut self,
+        call: NodeId,
+        method: &str,
+        arg_count: usize,
+        written: &[gossamer_ast::NamedArg],
+        span: Span,
+    ) -> Option<Signature> {
+        let candidates = self.signatures.methods.get(method)?;
+        let (first_owner, first) = candidates.first()?;
+        let omits = |sig: &Signature| arg_count < sig.names.len() && sig.has_defaults();
+        if written.is_empty() && !candidates.iter().any(|(_, sig)| omits(sig)) {
+            return None;
+        }
+        // A call that supplies every argument of one declaration by position,
+        // and that no declaration's trailing defaults would complete, needs no
+        // rewrite: the candidates share only a name with the receiver's type.
+        let fills_defaults = |sig: &Signature| {
+            arg_count < sig.names.len() && sig.defaults[arg_count..].iter().all(Option::is_some)
+        };
+        if written.is_empty()
+            && candidates
+                .iter()
+                .any(|(_, sig)| arg_count == sig.names.len())
+            && !candidates.iter().any(|(_, sig)| fills_defaults(sig))
+        {
+            return None;
+        }
+        let owner = self.receiver.and_then(|receiver| receiver(call));
+        if self.receiver.is_none() || (owner.is_none() && !self.settle_all) {
+            self.deferred.push(DeferredMethodCall {
+                call,
+                written: written.to_vec(),
+            });
+            return None;
+        }
+        let differing = candidates
+            .iter()
+            .find(|(_, sig)| !sig.rewrites_same_as(first));
+        let reached = match &owner {
+            Some(owner) => {
+                let reached = self.signatures.reached_from(owner, method);
+                // A built-in type answers the name with a method of its own,
+                // which has nothing to rewrite.
+                if reached.is_empty() && !self.signatures.declared.contains(owner) {
+                    return None;
+                }
+                reached
+            }
+            None => Vec::new(),
+        };
+        if let Some((sig, rest)) = reached.split_first()
+            && rest.iter().all(|other| other.rewrites_same_as(sig))
+        {
+            return Some((*sig).clone());
+        }
+        let Some((other_owner, _)) = differing else {
+            return Some(first.clone());
+        };
+        // A receiver that declares none of these, or whose type is unknown,
+        // has nothing to rewrite in a call naming no argument.
+        if reached.is_empty() && (owner.is_some() || written.is_empty()) {
+            return None;
+        }
+        self.diagnostics.push(ResolveDiagnostic::new(
+            ResolveError::AmbiguousNamedArgument {
+                method: method.to_string(),
+                first: first_owner.clone(),
+                second: other_owner.clone(),
+            },
+            span,
+        ));
+        None
     }
 
     fn unsupported_target(

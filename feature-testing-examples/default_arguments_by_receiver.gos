@@ -1,0 +1,87 @@
+// A method's defaults and labels belong to the type that declares it. A
+// built-in type's method, or another type's, of the same name takes the
+// arguments its own receiver says.
+use std::sync::channel
+
+struct Router {
+    seen: Vec<String>
+
+    fn reverse(&self, name: String, args: [String] = []) -> String { f"{name}/{args.len()}" }
+    fn push(&mut self, path: String, loud: bool = false) {
+        self.seen.push(if loud { path.to_uppercase() } else { path })
+    }
+    fn send(&self, n: i64, twice: bool = false) -> i64 { if twice { n * 2 } else { n } }
+    fn abs(&self, floor: i64 = 7) -> i64 { floor }
+    fn insert(&self, k: String, v: i64, w: i64 = 1) -> String { f"{k}{v}{w}" }
+}
+
+struct Step {
+    n: i64
+
+    fn step(&self, by: i64, twice: bool = false) -> Step {
+        Step { n: self.n + if twice { by * 2 } else { by } }
+    }
+    fn each(&self, f: Fn(Step) -> i64, extra: i64 = 1) -> i64 { f(Step { n: self.n }) + extra }
+}
+
+struct Plain {
+    n: i64
+
+    fn step(&self) -> i64 { self.n }
+    fn each(&self) -> i64 { self.n + 1 }
+}
+
+trait Greet {
+    fn name(&self) -> String
+    fn greet(&self, word: String = "hello") -> String { f"{word} {self.name()}" }
+}
+
+struct Cat {}
+
+struct Box2<T> {
+    held: T
+
+    fn get(&self, times: i64 = 1) -> String where T: Display { f"{self.held}".repeat(times) }
+}
+
+impl Greet for Cat {
+    fn name(&self) -> String { "cat" }
+}
+
+impl Greet for i64 {
+    fn name(&self) -> String { f"{self}" }
+}
+
+impl Greet for String {
+    fn name(&self) -> String { self.to_uppercase() }
+}
+
+fn greeting<T: Greet>(x: T) -> String { x.greet() + x.greet(word: ", hi") }
+
+fn main() {
+    let mut router = Router { seen: #[] }
+    router.push("a")
+    router.push("b", loud: true)
+    let mut xs = #[3, 1, 2]
+    xs.push(9)
+    xs.reverse()
+    xs[0..2].reverse()
+    println(f"{router.seen} {xs} {router.reverse("x")} {router.reverse(args: ["p"], name: "y")}")
+
+    let tx, rx = channel()
+    let sender = spawn(|| tx.send(5))
+    let received = rx.recv()
+    let _ = sender.join()
+    let mut m = { "k": 1 }
+    m.insert("j", 2)
+    println(f"{router.send(4)} {router.send(4, twice: true)} {received:?} {(-3).abs()} {router.abs()}")
+    println(f"{m.len()} {router.insert("k", 1)} {router.insert(v: 2, k: "z")}")
+
+    let a = Step { n: 1 }
+    println(f"{a.step(1).step(2, twice: true).step(3).n} {Plain { n: 9 }.step()} {Plain { n: 2 }.each()}")
+    println(a.each(|x| x.step(1).n))
+    println(a.each(extra: 5, f: |x| x.step(1, twice: true).step(4).n))
+    println(#[a, a.step(1)].map(|x| x.step(7).step(1).n))
+    println(f"{Cat {}.greet()} {Cat {}.greet("bye")} {"dog".greet()} {greeting(Cat {})} {5.greet()}")
+    println(f"{Box2 { held: 4 }.get()} {Box2 { held: "ab" }.get(times: 2)} {m.get("k"):?}")
+}

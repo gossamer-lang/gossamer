@@ -1,5 +1,5 @@
-//! The table under one `GosSet` element family: insertion-ordered for a
-//! `Set`, which every tier reproduces, or the ordered B+ tree for a
+//! The table under one `GosSet` element family: an index map for a `Set`,
+//! whose order every tier reproduces, or the ordered B+ tree for a
 //! `BTreeSet`.
 
 use std::borrow::Borrow;
@@ -83,15 +83,15 @@ impl<K: Hash + Eq + Clone + TableKey, V> OrdTable<K, V> {
         }
     }
 
-    /// Removes the entry under `key`; a `Set` keeps the others in the order
-    /// they were added.
-    pub(crate) fn shift_remove<Q>(&mut self, key: &Q) -> Option<V>
+    /// Removes the entry under `key` in constant time; in a `Set` the last
+    /// entry takes its place, as in the interpreter's table.
+    pub(crate) fn remove<Q>(&mut self, key: &Q) -> Option<V>
     where
         K: Borrow<Q>,
         Q: Hash + Eq + TableKey + ?Sized,
     {
         match self {
-            Self::Hash(h) => h.shift_remove(key),
+            Self::Hash(h) => h.swap_remove(key),
             Self::Tree(o) => {
                 let OrderedEntries(t, order) = &mut **o;
                 t.remove(|k| k.borrow().table_cmp(key, order))
@@ -245,5 +245,31 @@ impl<K: Hash + Eq + Clone + TableKey, V: Clone> OrdTable<K, V> {
 impl<K: Hash + Eq + Clone + TableKey> PartialEq for OrdTable<K, ()> {
     fn eq(&self, other: &Self) -> bool {
         self.len() == other.len() && self.keys().all(|k| other.contains_key(k))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{OrdTable, TableOrder};
+    use crate::c_abi::map::KeyOrder;
+
+    fn one_to_six_without_two(mut set: OrdTable<i64, ()>) -> Vec<i64> {
+        for n in 1..=6 {
+            set.add(n);
+        }
+        assert!(set.remove(&2).is_some());
+        assert!(set.remove(&2).is_none());
+        set.keys().copied().collect()
+    }
+
+    #[test]
+    fn removing_from_a_set_moves_only_the_last_element() {
+        assert_eq!(one_to_six_without_two(OrdTable::default()), [1, 6, 3, 4, 5]);
+    }
+
+    #[test]
+    fn removing_from_an_ordered_set_keeps_key_order() {
+        let tree = OrdTable::ordered(TableOrder::Word(KeyOrder::Signed));
+        assert_eq!(one_to_six_without_two(tree), [1, 3, 4, 5, 6]);
     }
 }

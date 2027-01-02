@@ -4685,10 +4685,11 @@ fn is_capture_name(text: &str) -> bool {
 }
 
 fn literal_string(expr: &Expr) -> Option<String> {
-    if let ExprKind::Literal(Literal::String(s)) = &expr.kind {
-        Some(s.clone())
-    } else {
-        None
+    match &expr.kind {
+        ExprKind::Literal(Literal::String(value) | Literal::RawString { value, .. }) => {
+            Some(value.clone())
+        }
+        _ => None,
     }
 }
 

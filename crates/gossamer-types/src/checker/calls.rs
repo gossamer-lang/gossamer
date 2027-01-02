@@ -1051,6 +1051,7 @@ impl TypeChecker<'_> {
         // variable each, so independent call sites bind the parameters
         // independently (without this, the second call with a different
         // concrete type fails to unify against the first's binding).
+        let callee_def = callee_item.as_ref().map(|(def, _)| *def);
         let inst: Option<(gossamer_resolve::DefId, Vec<Ty>, crate::Substs)> =
             callee_item.and_then(|(def, explicit)| {
                 let n = self.fn_generic_arity.get(&def).copied()?;
@@ -1090,6 +1091,9 @@ impl TypeChecker<'_> {
         if effective == sig.inputs.len() {
             for (param, (arg_ty, arg_expr)) in sig.inputs.iter().zip(arg_tys.iter().zip(args)) {
                 self.check_sig_param_arg(*param, *arg_ty, arg_expr);
+            }
+            if let Some(def) = callee_def {
+                self.check_type_bounds(def, callee.span);
             }
             if let Some((def, vars, _)) = &inst {
                 self.check_trait_bounds(*def, vars, callee.span);

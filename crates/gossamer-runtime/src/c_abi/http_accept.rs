@@ -2,9 +2,10 @@
 //!
 //! The thread that called `serve` accepts while connections come slowly. When
 //! they come faster than it takes them, scheduler workers accept instead
-//! ([`help`]), each keeping the connections it takes unless another has fewer.
-//! The calling thread then only sees to it that connections are taken while
-//! every one of those workers is busy, and accepts again once they stop.
+//! ([`help`]), each on a listener of its own and each keeping the connections
+//! it takes unless another worker has fewer. The calling thread then accepts
+//! only on the listeners no worker has, and sees to it that connections are
+//! taken from a worker's listener while that worker is busy.
 //!
 //! What serves an accepted connection from then on is in [`super::http_conns`].
 
@@ -52,6 +53,7 @@ impl Drop for LiveConn {
 }
 
 /// Accepts on `listener` until the server shuts down. Answers `false` when the
+/// Accepts on `listener` until the server shuts down. Answers `false` when the
 /// listener itself failed. No connection is accepted once this returns.
 pub(crate) fn accept_until_shutdown(listener: TcpListener, admission: Admission) -> bool {
     install_http_shutdown_signal_handler();
@@ -65,8 +67,9 @@ pub(crate) fn accept_until_shutdown(listener: TcpListener, admission: Admission)
     if listener.set_nonblocking(true).is_err() {
         return false;
     }
+    let listener = mio::net::TcpListener::from_std(listener);
     #[cfg(target_os = "linux")]
-    let Ok(help) = help::Help::new(&listener) else {
+    let Ok(help) = help::Help::new(listener) else {
         return false;
     };
     let listening = Arc::new(Listening {
@@ -77,7 +80,10 @@ pub(crate) fn accept_until_shutdown(listener: TcpListener, admission: Admission)
         #[cfg(target_os = "linux")]
         help,
     });
-    let served = listening.accept(mio::net::TcpListener::from_std(listener));
+    #[cfg(target_os = "linux")]
+    let served = listening.accept();
+    #[cfg(not(target_os = "linux"))]
+    let served = listening.accept(listener);
     #[cfg(target_os = "linux")]
     listening.help.stop();
     // Dropped here with its listeners, so the port is given back on return.
@@ -85,13 +91,14 @@ pub(crate) fn accept_until_shutdown(listener: TcpListener, admission: Admission)
     served
 }
 
-/// What the accept loops of one listener share.
+/// What the accept loops of one server share.
 struct Listening {
     admission: Admission,
     live: Arc<AtomicUsize>,
     /// Wakes the loop of the thread or goroutine that called `serve`.
     #[cfg(target_os = "linux")]
     caller: std::sync::OnceLock<CallerWake>,
+    /// The listeners, and the workers accepting on them.
     #[cfg(target_os = "linux")]
     help: help::Help,
 }
@@ -138,12 +145,14 @@ impl Listening {
             || crate::sched_global::is_shutdown_requested()
     }
 
-    /// The accept loop of the thread or goroutine that called `serve`.
-    fn accept(self: &Arc<Self>, mut listener: mio::net::TcpListener) -> bool {
-        let Ok(mut arrivals) = Arrivals::new(&mut listener) else {
+    /// The accept loop of the thread or goroutine that called `serve`. It
+    /// takes connections from the listeners no worker accepts on.
+    #[cfg(target_os = "linux")]
+    fn accept(self: &Arc<Self>) -> bool {
+        let help = &self.help;
+        let Ok(mut arrivals) = Arrivals::new(help.watched()) else {
             return false;
         };
-        #[cfg(target_os = "linux")]
         match arrivals.wake() {
             Ok(wake) => drop(self.caller.set(wake)),
             Err(_) => return false,
@@ -151,20 +160,97 @@ impl Listening {
         let mut backoff = AcceptBackoff::new();
         // Counts the connections taken.
         let mut turn = 0_u32;
-        #[cfg(target_os = "linux")]
         let mut burst = 0_u32;
+        let mut slots = Vec::new();
+        // For each listener, the batches its worker had taken at the last look.
+        let mut looked = Vec::new();
         loop {
-            #[cfg(target_os = "linux")]
             arrivals.begin_look();
             if self.closing() {
                 return true;
             }
-            #[cfg(target_os = "linux")]
-            if !arrivals.standing_by && self.help.accepts() {
-                if arrivals.stand_by(&listener).is_err() {
-                    return false;
+            help.slots_into(&mut slots);
+            looked.resize(slots.len(), 0);
+            let mut took = false;
+            let mut refused = false;
+            for slot in slots.iter().filter(|slot| !slot.helped()) {
+                match take(slot.listener()) {
+                    Taken::One(accepted) => {
+                        backoff.reset();
+                        if self.closing() {
+                            let _ = accepted.stream.shutdown(Shutdown::Both);
+                            return true;
+                        }
+                        turn = turn.wrapping_add(1);
+                        self.start(accepted, turn);
+                        took = true;
+                        burst += 1;
+                        if burst >= help::BURST {
+                            burst = 0;
+                            help::start_one(self);
+                        }
+                    }
+                    Taken::Empty => {}
+                    Taken::Refused => refused = true,
+                    Taken::Broken => return false,
                 }
+            }
+            if took {
                 continue;
+            }
+            if refused {
+                backoff.settle();
+                continue;
+            }
+            burst = burst.saturating_sub(1);
+            let limit = (help.helpers() > 0).then_some(help::HELP_STALLED);
+            if arrivals.wait(help.watched(), limit).is_err() {
+                return false;
+            }
+            if limit.is_some() {
+                turn = self.take_stalled(&slots, &mut looked, turn);
+            }
+        }
+    }
+
+    /// Takes the connections waiting on each listener whose worker took none
+    /// since the last look, unless that worker sleeps until one arrives: a
+    /// goroutine that does not yield keeps its worker from its listener.
+    /// Answers `turn` counted up by the connections taken.
+    #[cfg(target_os = "linux")]
+    fn take_stalled(&self, slots: &[Arc<help::Slot>], looked: &mut [usize], mut turn: u32) -> u32 {
+        for (slot, looked) in slots.iter().zip(looked) {
+            if !slot.helped() {
+                continue;
+            }
+            let taken = slot.taken();
+            let moved = std::mem::replace(looked, taken) != taken;
+            if moved || crate::sched_global::worker_parked(slot.worker()) {
+                continue;
+            }
+            for _ in 0..help::BATCH {
+                let Taken::One(accepted) = take(slot.listener()) else {
+                    break;
+                };
+                turn = turn.wrapping_add(1);
+                self.start(accepted, turn);
+            }
+        }
+        turn
+    }
+
+    /// The accept loop of the thread or goroutine that called `serve`.
+    #[cfg(not(target_os = "linux"))]
+    fn accept(self: &Arc<Self>, mut listener: mio::net::TcpListener) -> bool {
+        let Ok(mut arrivals) = Arrivals::new(&mut listener) else {
+            return false;
+        };
+        let mut backoff = AcceptBackoff::new();
+        // Counts the connections taken.
+        let mut turn = 0_u32;
+        loop {
+            if self.closing() {
+                return true;
             }
             match take(&listener) {
                 Taken::One(accepted) => {
@@ -175,27 +261,8 @@ impl Listening {
                     }
                     turn = turn.wrapping_add(1);
                     self.start(accepted, turn);
-                    #[cfg(target_os = "linux")]
-                    {
-                        burst += 1;
-                        if burst >= help::BURST {
-                            burst = 0;
-                            help::start_one(self);
-                        }
-                    }
                 }
                 Taken::Empty => {
-                    #[cfg(target_os = "linux")]
-                    {
-                        burst = burst.saturating_sub(1);
-                    }
-                    #[cfg(target_os = "linux")]
-                    if arrivals.standing_by {
-                        if self.stand_by(&mut arrivals, &listener).is_err() {
-                            return false;
-                        }
-                        continue;
-                    }
                     if arrivals.wait(&mut listener).is_err() {
                         return false;
                     }
@@ -206,7 +273,6 @@ impl Listening {
         }
     }
 
-    /// Counts `accepted` among the server's connections, or refuses it when
     /// the server has as many as it may.
     fn admit(&self, accepted: Accepted) -> Option<(LiveConn, Accepted)> {
         if self
@@ -336,6 +402,8 @@ fn start_with(
 
 /// Ends the wait of the loop that called `serve`, so it looks at the queue and
 /// the shutdown flags again.
+/// Ends the wait of the loop that called `serve`, so it looks at its
+/// listeners and the shutdown flags again.
 #[cfg(target_os = "linux")]
 enum CallerWake {
     Goroutine(crate::netpoll::Interrupter),
@@ -344,32 +412,6 @@ enum CallerWake {
 
 #[cfg(target_os = "linux")]
 impl Listening {
-    /// Waits while workers accept, until they stop, the server does, or none
-    /// of them took a connection for a while, which has the caller look at the
-    /// queue itself.
-    fn stand_by(
-        &self,
-        arrivals: &mut Arrivals,
-        listener: &mio::net::TcpListener,
-    ) -> std::io::Result<()> {
-        let mut taken = self.help.taken();
-        loop {
-            arrivals.begin_look();
-            if self.closing() {
-                return Ok(());
-            }
-            if !self.help.accepts() {
-                return arrivals.resume(listener);
-            }
-            arrivals.wait_for_wake(help::HELP_STALLED)?;
-            let now = self.help.taken();
-            if now == taken {
-                return Ok(());
-            }
-            taken = now;
-        }
-    }
-
     /// Wakes the loop of the thread or goroutine that called `serve`.
     fn wake_caller(&self) {
         match self.caller.get() {
@@ -380,15 +422,12 @@ impl Listening {
     }
 }
 
-/// Readiness of the listener for the thread or goroutine that called `serve`.
+/// Readiness of the listeners for the thread or goroutine that called `serve`.
 struct Arrivals {
     waiter: Waiter,
-    /// The interrupts seen before the last look at the queue and the flags.
+    /// The interrupts seen before the last look at the listeners and the flags.
     #[cfg(target_os = "linux")]
     seen: u64,
-    /// Whether the listener's readiness goes to the workers accepting instead.
-    #[cfg(target_os = "linux")]
-    standing_by: bool,
 }
 
 enum Waiter {
@@ -400,27 +439,23 @@ enum Waiter {
 
 const LISTENER: mio::Token = mio::Token(0);
 
+#[cfg(target_os = "linux")]
 impl Arrivals {
-    fn new(listener: &mut mio::net::TcpListener) -> std::io::Result<Self> {
+    fn new(watched: &help::Watched) -> std::io::Result<Self> {
+        let fd = watched.fd();
+        let mut source = mio::unix::SourceFd(&fd);
         let waiter = if crate::sched_global::current_gid().is_some() {
-            Waiter::Goroutine(crate::netpoll::Registration::new(&mut source(listener))?)
+            Waiter::Goroutine(crate::netpoll::Registration::new(&mut source)?)
         } else {
             let poll = mio::Poll::new()?;
             poll.registry()
-                .register(&mut source(listener), LISTENER, mio::Interest::READABLE)?;
+                .register(&mut source, LISTENER, mio::Interest::READABLE)?;
             Waiter::Thread(poll, mio::Events::with_capacity(2))
         };
-        Ok(Self {
-            waiter,
-            #[cfg(target_os = "linux")]
-            seen: 0,
-            #[cfg(target_os = "linux")]
-            standing_by: false,
-        })
+        Ok(Self { waiter, seen: 0 })
     }
 
     /// What ends this wait from another thread.
-    #[cfg(target_os = "linux")]
     fn wake(&self) -> std::io::Result<CallerWake> {
         Ok(match &self.waiter {
             Waiter::Goroutine(registration) => {
@@ -432,71 +467,65 @@ impl Arrivals {
         })
     }
 
-    /// Marks the start of a look at the queue and the shutdown flags: a wake
-    /// from here on ends the next wait.
-    #[cfg(target_os = "linux")]
+    /// Marks the start of a look at the listeners and the shutdown flags: a
+    /// wake from here on ends the next wait.
     fn begin_look(&mut self) {
         if let Waiter::Goroutine(registration) = &self.waiter {
             self.seen = registration.interrupts();
         }
     }
 
-    /// Leaves the listener's readiness to the workers accepting.
-    #[cfg(target_os = "linux")]
-    fn stand_by(&mut self, listener: &mio::net::TcpListener) -> std::io::Result<()> {
-        self.standing_by = true;
-        let mut source = source(listener);
-        match &self.waiter {
-            Waiter::Goroutine(registration) => registration.suspend(&mut source),
-            Waiter::Thread(poll, _) => poll.registry().deregister(&mut source),
-        }
-    }
-
-    /// Takes the listener's readiness back. Connections already waiting are
-    /// reported.
-    #[cfg(target_os = "linux")]
-    fn resume(&mut self, listener: &mio::net::TcpListener) -> std::io::Result<()> {
-        self.standing_by = false;
-        let mut source = source(listener);
-        match &self.waiter {
-            Waiter::Goroutine(registration) => registration.resume(&mut source),
-            Waiter::Thread(poll, _) => {
-                poll.registry()
-                    .register(&mut source, LISTENER, mio::Interest::READABLE)
-            }
-        }
-    }
-
-    /// Waits for a [`CallerWake`], up to `limit`.
-    #[cfg(target_os = "linux")]
-    fn wait_for_wake(&mut self, limit: std::time::Duration) -> std::io::Result<()> {
+    /// Waits for a connection on a watched listener or for a [`CallerWake`],
+    /// up to `limit`.
+    fn wait(
+        &mut self,
+        watched: &help::Watched,
+        limit: Option<std::time::Duration>,
+    ) -> std::io::Result<()> {
         match &mut self.waiter {
             Waiter::Goroutine(registration) => {
-                let until = crate::platform::Instant::now() + limit;
+                let fd = watched.fd();
+                registration.follow(&mut mio::unix::SourceFd(&fd))?;
+                let until = limit.map(|limit| crate::platform::Instant::now() + limit);
                 let _ = registration.park_until_ready(
                     crate::netpoll::Direction::Read,
-                    Some(until),
+                    until,
                     self.seen,
                 );
                 Ok(())
             }
-            Waiter::Thread(poll, events) => match poll.poll(events, Some(limit)) {
-                Err(e) if e.kind() != std::io::ErrorKind::Interrupted => Err(e),
-                _ => Ok(()),
-            },
+            // Bounded, so that the thread hands back the memory its last
+            // connections freed.
+            Waiter::Thread(poll, events) => {
+                match poll.poll(events, limit.or_else(crate::mark_thread_idle)) {
+                    Err(e) if e.kind() != std::io::ErrorKind::Interrupted => Err(e),
+                    _ => Ok(()),
+                }
+            }
         }
     }
+}
 
-    /// Waits for a connection, or for a wake to look for something else.
+#[cfg(not(target_os = "linux"))]
+impl Arrivals {
+    fn new(listener: &mut mio::net::TcpListener) -> std::io::Result<Self> {
+        let waiter = if crate::sched_global::current_gid().is_some() {
+            Waiter::Goroutine(crate::netpoll::Registration::new(&mut Borrowed(listener))?)
+        } else {
+            let poll = mio::Poll::new()?;
+            poll.registry()
+                .register(&mut Borrowed(listener), LISTENER, mio::Interest::READABLE)?;
+            Waiter::Thread(poll, mio::Events::with_capacity(2))
+        };
+        Ok(Self { waiter })
+    }
+
+    /// Waits for a connection.
     fn wait(&mut self, listener: &mut mio::net::TcpListener) -> std::io::Result<()> {
         match &mut self.waiter {
             Waiter::Goroutine(registration) => {
-                registration.follow(&mut source(listener))?;
-                #[cfg(target_os = "linux")]
-                let _ =
-                    registration.park_until_ready(crate::netpoll::Direction::Read, None, self.seen);
+                registration.follow(&mut Borrowed(listener))?;
                 // Nothing interrupts this wait, so it ends only on readiness.
-                #[cfg(not(target_os = "linux"))]
                 let _ = registration.wait(crate::netpoll::Direction::Read, None);
                 Ok(())
             }
@@ -508,18 +537,6 @@ impl Arrivals {
             },
         }
     }
-}
-
-/// The listener as its readiness is registered.
-#[cfg(target_os = "linux")]
-fn source(listener: &mio::net::TcpListener) -> help::OneWaiter {
-    help::OneWaiter::new(listener)
-}
-
-/// The listener as its readiness is registered.
-#[cfg(not(target_os = "linux"))]
-fn source(listener: &mut mio::net::TcpListener) -> Borrowed<'_> {
-    Borrowed(listener)
 }
 
 /// A listener registered while something else owns it.
@@ -553,14 +570,13 @@ impl mio::event::Source for Borrowed<'_> {
 
 /// Scheduler workers accepting beside the thread that called `serve`.
 ///
-/// Linux can wake a single one of the threads waiting for a connection, and
-/// prefers one that is asleep. Elsewhere every waiting thread would wake for
-/// each connection, so the one accept loop stays alone there.
+/// Linux gives each new connection to one of the listeners sharing a port, so
+/// every worker that accepts has a listener of its own and none waits for
+/// another to take a connection. Elsewhere the one accept loop stays alone.
 #[cfg(target_os = "linux")]
 mod help {
     use std::collections::BTreeSet;
-    use std::net::TcpListener;
-    use std::os::fd::{AsRawFd, RawFd};
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -578,68 +594,9 @@ mod help {
     /// them.
     pub(super) const BATCH: u32 = 16;
 
-    /// The most workers taking connections at once. Each connection is taken
-    /// under the listener's one lock in the kernel, so past a few threads
-    /// another one adds waiting for that lock and takes no more connections.
-    pub(super) const MOST_TAKING: usize = 4;
-
-    /// Lets a few workers at a time take connections. One that finds them all
-    /// at it goes on with its other goroutines instead of waiting.
-    #[derive(Default)]
-    pub(super) struct Gate(AtomicUsize);
-
-    impl Gate {
-        /// Set in the count of workers inside when one was turned away.
-        const TURNED_AWAY: usize = 1 << (usize::BITS - 1);
-
-        /// A turn to take connections, or `None` when enough workers have one.
-        /// The next of those to finish is told, and looks at the queue again:
-        /// the caller may be the only one woken for a connection in it.
-        pub(super) fn enter(&self) -> Option<Turn<'_>> {
-            let before = self
-                .0
-                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |state| {
-                    Some(if state & !Self::TURNED_AWAY < MOST_TAKING {
-                        state + 1
-                    } else {
-                        state | Self::TURNED_AWAY
-                    })
-                });
-            let (Ok(before) | Err(before)) = before;
-            (before & !Self::TURNED_AWAY < MOST_TAKING).then(|| Turn(self))
-        }
-
-        fn leave(&self) -> bool {
-            let before = self
-                .0
-                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |state| {
-                    Some((state & !Self::TURNED_AWAY) - 1)
-                });
-            let (Ok(before) | Err(before)) = before;
-            before & Self::TURNED_AWAY != 0
-        }
-    }
-
-    /// A worker's turn to take connections.
-    pub(super) struct Turn<'a>(&'a Gate);
-
-    impl Turn<'_> {
-        /// Ends the turn. Answers whether a worker was turned away since the
-        /// last turn ended, which leaves the queue to the caller.
-        pub(super) fn end(self) -> bool {
-            std::mem::ManuallyDrop::new(self).0.leave()
-        }
-    }
-
-    impl Drop for Turn<'_> {
-        fn drop(&mut self) {
-            self.0.leave();
-        }
-    }
-
-    /// How long the workers accepting may go without taking a connection before
-    /// the calling thread looks at the queue: the longest one can wait there while
-    /// goroutines that do not yield hold every one of those workers.
+    /// How often the calling thread looks for a worker that took no connection
+    /// while it was busy: the longest a connection waits on the listener of a
+    /// worker held by a goroutine that does not yield.
     pub(super) const HELP_STALLED: std::time::Duration = std::time::Duration::from_millis(5);
 
     /// How long a worker that accepts waits for a connection before it stops.
@@ -647,19 +604,113 @@ mod help {
     /// scheduler's own idle limit.
     pub(super) const HELP_IDLE: std::time::Duration = std::time::Duration::from_secs(10);
 
-    /// The workers accepting on one listener.
-    pub(super) struct Help {
+    /// One of the listeners on the server's port.
+    pub(super) struct Slot {
         listener: mio::net::TcpListener,
+        /// Whether a worker accepts on it. The calling thread does otherwise.
+        helped: AtomicBool,
+        /// Batches of connections its worker took, counted so the calling
+        /// thread sees that they are.
+        taken: AtomicUsize,
+        /// The index of the worker its helper last ran on.
+        worker: AtomicUsize,
+    }
+
+    impl Slot {
+        fn new(listener: mio::net::TcpListener, helped: bool) -> Arc<Self> {
+            Arc::new(Self {
+                listener,
+                helped: AtomicBool::new(helped),
+                taken: AtomicUsize::new(0),
+                worker: AtomicUsize::new(usize::MAX),
+            })
+        }
+
+        pub(super) fn listener(&self) -> &mio::net::TcpListener {
+            &self.listener
+        }
+
+        pub(super) fn helped(&self) -> bool {
+            self.helped.load(Ordering::Acquire)
+        }
+
+        pub(super) fn taken(&self) -> usize {
+            self.taken.load(Ordering::Relaxed)
+        }
+
+        pub(super) fn worker(&self) -> usize {
+            self.worker.load(Ordering::Relaxed)
+        }
+    }
+
+    /// The listeners no worker accepts on, as one descriptor that is readable
+    /// while a connection waits on any of them.
+    pub(super) struct Watched(OwnedFd);
+
+    impl Watched {
+        fn new() -> std::io::Result<Self> {
+            // SAFETY: the call takes no pointer.
+            let fd = unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) };
+            if fd < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            // SAFETY: `fd` was just opened and nothing else owns it.
+            Ok(Self(unsafe { OwnedFd::from_raw_fd(fd) }))
+        }
+
+        pub(super) fn fd(&self) -> RawFd {
+            self.0.as_raw_fd()
+        }
+
+        /// Watches `listener`. Connections already waiting on it are reported.
+        fn add(&self, listener: &mio::net::TcpListener) -> std::io::Result<()> {
+            let mut event = libc::epoll_event {
+                events: libc::EPOLLIN.cast_unsigned(),
+                u64: 0,
+            };
+            // SAFETY: both descriptors are open for the call, and `event`
+            // outlives it.
+            let added = unsafe {
+                libc::epoll_ctl(
+                    self.fd(),
+                    libc::EPOLL_CTL_ADD,
+                    listener.as_raw_fd(),
+                    &raw mut event,
+                )
+            };
+            if added == 0 {
+                Ok(())
+            } else {
+                Err(std::io::Error::last_os_error())
+            }
+        }
+
+        fn remove(&self, listener: &mio::net::TcpListener) {
+            // SAFETY: both descriptors are open for the call, which reads no
+            // event for a delete.
+            unsafe {
+                libc::epoll_ctl(
+                    self.fd(),
+                    libc::EPOLL_CTL_DEL,
+                    listener.as_raw_fd(),
+                    std::ptr::null_mut(),
+                );
+            }
+        }
+    }
+
+    /// The listeners of one server and the workers accepting on them.
+    pub(super) struct Help {
+        /// The first is the listener `serve` was given. The others were opened
+        /// beside it, one for each worker that accepted at once, and stay open
+        /// as long as the server does: closing one would drop the connections
+        /// waiting on it.
+        slots: parking_lot::RwLock<Vec<Arc<Slot>>>,
+        watched: Watched,
         /// The worker indices asked to accept.
         asked: parking_lot::Mutex<BTreeSet<usize>>,
         /// How many of them there are, read without the lock.
         count: AtomicUsize,
-        /// How many are registered for connections.
-        registered: AtomicUsize,
-        /// Batches of connections taken, counted so the calling thread sees
-        /// that they are.
-        taken: AtomicUsize,
-        gate: Gate,
         /// The waits a stop has to end, by worker index.
         waits: parking_lot::Mutex<Vec<(usize, Interrupter)>>,
         stopping: AtomicBool,
@@ -667,27 +718,35 @@ mod help {
     }
 
     impl Help {
-        pub(super) fn new(listener: &TcpListener) -> std::io::Result<Self> {
+        pub(super) fn new(listener: mio::net::TcpListener) -> std::io::Result<Self> {
+            let watched = Watched::new()?;
+            watched.add(&listener)?;
             Ok(Self {
-                listener: mio::net::TcpListener::from_std(listener.try_clone()?),
+                slots: parking_lot::RwLock::new(vec![Slot::new(listener, false)]),
+                watched,
                 asked: parking_lot::Mutex::default(),
                 count: AtomicUsize::new(0),
-                registered: AtomicUsize::new(0),
-                taken: AtomicUsize::new(0),
-                gate: Gate::default(),
                 waits: parking_lot::Mutex::default(),
                 stopping: AtomicBool::new(false),
                 open: Arc::default(),
             })
         }
 
-        /// Whether a worker is registered for connections.
-        pub(super) fn accepts(&self) -> bool {
-            self.registered.load(Ordering::SeqCst) > 0
+        pub(super) fn watched(&self) -> &Watched {
+            &self.watched
         }
 
-        pub(super) fn taken(&self) -> usize {
-            self.taken.load(Ordering::Relaxed)
+        /// How many workers accept.
+        pub(super) fn helpers(&self) -> usize {
+            self.count.load(Ordering::Acquire)
+        }
+
+        /// Brings `slots` up to date with the listeners open now.
+        pub(super) fn slots_into(&self, slots: &mut Vec<Arc<Slot>>) {
+            let open = self.slots.read();
+            if slots.len() != open.len() {
+                slots.clone_from(&open);
+            }
         }
 
         /// Ends every helper and waits until none accepts any more.
@@ -709,6 +768,35 @@ mod help {
             self.asked.lock().remove(&index);
             self.count.fetch_sub(1, Ordering::AcqRel);
         }
+
+        /// A listener for one more worker: one that no worker accepts on, or a
+        /// new one while there are fewer listeners than `workers`.
+        pub(super) fn claim(&self, workers: usize) -> Option<Arc<Slot>> {
+            let mut slots = self.slots.write();
+            let free = slots.iter().find(|slot| {
+                slot.helped
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+            });
+            if let Some(slot) = free {
+                self.watched.remove(&slot.listener);
+                return Some(Arc::clone(slot));
+            }
+            if slots.len() >= workers {
+                return None;
+            }
+            let first = socket2::SockRef::from(&slots.first()?.listener);
+            let listener = crate::listen::bind_beside(first).ok()?;
+            let slot = Slot::new(mio::net::TcpListener::from_std(listener), true);
+            slots.push(Arc::clone(&slot));
+            Some(slot)
+        }
+
+        /// Leaves `slot` to the calling thread again.
+        pub(super) fn release(&self, slot: &Slot) {
+            slot.helped.store(false, Ordering::Release);
+            let _ = self.watched.add(&slot.listener);
+        }
     }
 
     /// Asks one more worker to accept, when one does not yet.
@@ -718,7 +806,7 @@ mod help {
         if help.count.load(Ordering::Relaxed) >= workers {
             return;
         }
-        let index = {
+        let (index, slot) = {
             let mut asked = help.asked.lock();
             if help.stopping.load(Ordering::SeqCst) {
                 return;
@@ -726,13 +814,17 @@ mod help {
             let Some(index) = (0..workers).find(|index| !asked.contains(index)) else {
                 return;
             };
+            let Some(slot) = help.claim(workers) else {
+                return;
+            };
             asked.insert(index);
             help.count.fetch_add(1, Ordering::AcqRel);
             help.open.enter();
-            index
+            (index, slot)
         };
         let helper = Helper {
             listening: Arc::clone(listening),
+            slot,
             index,
             count: std::cell::Cell::new(0),
             _open: OpenHelper(Arc::clone(&help.open)),
@@ -748,12 +840,13 @@ mod help {
     /// One worker's accept loop.
     struct Helper {
         listening: Arc<Listening>,
+        slot: Arc<Slot>,
         index: usize,
         /// Counts the connections taken, which picks the worker each is
         /// compared with.
         count: std::cell::Cell<u32>,
         /// Dropped after `listening`, as fields drop in order: once a stop has
-        /// seen every helper leave, none of them holds the listener open.
+        /// seen every helper leave, none of them holds the listeners open.
         _open: OpenHelper,
     }
 
@@ -768,7 +861,12 @@ mod help {
 
     impl Drop for Helper {
         fn drop(&mut self) {
-            self.listening.help.leave(self.index);
+            let help = &self.listening.help;
+            help.release(&self.slot);
+            help.leave(self.index);
+            // The calling thread accepts on this listener again, and reads
+            // the flags that may have ended this helper.
+            self.listening.wake_caller();
         }
     }
 
@@ -785,20 +883,23 @@ mod help {
     impl Helper {
         fn run(self) {
             let help = &self.listening.help;
-            let mut source = OneWaiter::new(&help.listener);
+            let fd = self.slot.listener.as_raw_fd();
+            let mut source = mio::unix::SourceFd(&fd);
             let Ok(mut registration) = Registration::new(&mut source) else {
                 return;
             };
             help.waits
                 .lock()
                 .push((self.index, registration.interrupter(Direction::Read)));
-            help.registered.fetch_add(1, Ordering::SeqCst);
             let mut burst = 0_u32;
             loop {
+                if let Some(worker) = crate::sched_global::current_worker() {
+                    self.slot.worker.store(worker, Ordering::Relaxed);
+                }
                 let seen = registration.interrupts();
                 let (took, pause) = self.take_batch();
                 if took > 0 {
-                    help.taken.fetch_add(1, Ordering::Relaxed);
+                    self.slot.taken.fetch_add(1, Ordering::Relaxed);
                 }
                 burst += took;
                 match pause {
@@ -825,37 +926,17 @@ mod help {
                 }
             }
             registration.deregister(&mut source);
-            help.registered.fetch_sub(1, Ordering::SeqCst);
-            // The calling thread accepts again once no worker does, and a wake
-            // that ended this helper may have been meant for it.
-            self.listening.wake_caller();
             help.waits.lock().retain(|(index, _)| *index != self.index);
-            // A connection that arrived as this helper left may have been
-            // announced to it alone.
-            while matches!(self.take_batch(), (_, Pause::Batch)) {
-                crate::sched_global::yield_goroutine();
-            }
         }
 
-        /// Takes up to a batch of connections when it gets a turn to, answering
-        /// how many and why it stopped.
+        /// Takes up to a batch of connections, answering how many and why it
+        /// stopped.
         fn take_batch(&self) -> (u32, Pause) {
-            let Some(turn) = self.listening.help.gate.enter() else {
-                return (0, Pause::Empty);
-            };
-            let (took, pause) = self.take_in_turn();
-            match pause {
-                Pause::Empty if turn.end() => (took, Pause::Batch),
-                pause => (took, pause),
-            }
-        }
-
-        fn take_in_turn(&self) -> (u32, Pause) {
             for took in 0..BATCH {
                 if self.listening.closing() || self.listening.help.stopping.load(Ordering::SeqCst) {
                     return (took, Pause::Ended);
                 }
-                match take(&self.listening.help.listener) {
+                match take(&self.slot.listener) {
                     Taken::One(accepted) => {
                         let count = self.count.get().wrapping_add(1);
                         self.count.set(count);
@@ -866,74 +947,6 @@ mod help {
                 }
             }
             (BATCH, Pause::Batch)
-        }
-    }
-
-    /// A listener registered so that a connection wakes one of the threads
-    /// waiting for it instead of all of them.
-    pub(super) struct OneWaiter(RawFd);
-
-    impl OneWaiter {
-        pub(super) fn new(listener: &mio::net::TcpListener) -> Self {
-            Self(listener.as_raw_fd())
-        }
-    }
-
-    impl mio::event::Source for OneWaiter {
-        fn register(
-            &mut self,
-            registry: &mio::Registry,
-            token: mio::Token,
-            _interests: mio::Interest,
-        ) -> std::io::Result<()> {
-            let mut event = libc::epoll_event {
-                events: (libc::EPOLLIN | libc::EPOLLET | libc::EPOLLEXCLUSIVE).cast_unsigned(),
-                u64: token.0 as u64,
-            };
-            // SAFETY: both descriptors are open for the call, and `event`
-            // outlives it.
-            let added = unsafe {
-                libc::epoll_ctl(
-                    registry.as_raw_fd(),
-                    libc::EPOLL_CTL_ADD,
-                    self.0,
-                    &raw mut event,
-                )
-            };
-            if added == 0 {
-                Ok(())
-            } else {
-                Err(std::io::Error::last_os_error())
-            }
-        }
-
-        // The kernel refuses to modify an exclusive registration.
-        fn reregister(
-            &mut self,
-            registry: &mio::Registry,
-            token: mio::Token,
-            interests: mio::Interest,
-        ) -> std::io::Result<()> {
-            self.deregister(registry)?;
-            self.register(registry, token, interests)
-        }
-
-        fn deregister(&mut self, registry: &mio::Registry) -> std::io::Result<()> {
-            // SAFETY: both descriptors are open for the call, which reads no
-            // event for a delete.
-            let removed = unsafe {
-                libc::epoll_ctl(
-                    registry.as_raw_fd(),
-                    libc::EPOLL_CTL_DEL,
-                    self.0,
-                    std::ptr::null_mut(),
-                )
-            };
-            if removed == 0 {
-                Ok(())
-            } else {
-                Err(std::io::Error::last_os_error())
-            }
         }
     }
 }
@@ -1029,44 +1042,69 @@ mod tests {
         running.stop();
     }
 
-    #[test]
+    /// Whether a connection waits on a listener no worker accepts on.
     #[cfg(target_os = "linux")]
-    fn a_few_workers_at_a_time_take_connections() {
-        let gate = help::Gate::default();
-        let mut turns: Vec<_> = std::iter::from_fn(|| gate.enter()).collect();
-        assert_eq!(turns.len(), help::MOST_TAKING);
-        // The worker turned away leaves the queue to the next one that is done.
-        assert!(turns.pop().expect("a turn").end());
-        assert!(!turns.pop().expect("a turn").end());
-        // A turn that ended without an answer makes room as well.
-        drop(turns);
-        let turns: Vec<_> = std::iter::from_fn(|| gate.enter()).collect();
-        assert_eq!(turns.len(), help::MOST_TAKING);
+    fn watched_is_ready(help: &help::Help) -> bool {
+        let mut fd = libc::pollfd {
+            fd: help.watched().fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: `fd` is one entry, as the count says, and outlives the call.
+        unsafe { libc::poll(&raw mut fd, 1, 0) == 1 }
     }
 
     #[test]
     #[cfg(target_os = "linux")]
-    fn a_worker_turned_away_leaves_the_queue_to_one_still_taking() {
-        // Each thread adds work, then does all there is on its turn or leaves
-        // it to a thread that has one, as workers do with the queue.
-        let gate = help::Gate::default();
-        let queue = AtomicUsize::new(0);
-        std::thread::scope(|scope| {
-            for _ in 0..8 {
-                scope.spawn(|| {
-                    for _ in 0..500 {
-                        queue.fetch_add(1, Ordering::SeqCst);
-                        while let Some(turn) = gate.enter() {
-                            queue.swap(0, Ordering::SeqCst);
-                            if !turn.end() {
-                                break;
-                            }
-                        }
-                    }
-                });
-            }
-        });
-        assert_eq!(queue.load(Ordering::SeqCst), 0);
+    #[cfg_attr(miri, ignore)] // opens sockets, which Miri does not model
+    fn each_worker_that_accepts_gets_a_listener_until_every_worker_has_one() {
+        let listener = crate::listen::bind_tcp("127.0.0.1:0").expect("bind");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let help = help::Help::new(mio::net::TcpListener::from_std(listener)).expect("help");
+        let claimed: Vec<_> = std::iter::from_fn(|| help.claim(3)).collect();
+        assert_eq!(claimed.len(), 3);
+        let mut slots = Vec::new();
+        help.slots_into(&mut slots);
+        assert_eq!(slots.len(), 3);
+        assert!(slots.iter().all(|slot| slot.helped()));
+        // A listener given back is the next one claimed, and none is opened.
+        help.release(&claimed[1]);
+        assert!(!claimed[1].helped());
+        let again = help.claim(3).expect("the listener given back");
+        assert!(Arc::ptr_eq(&again, &claimed[1]));
+        help.slots_into(&mut slots);
+        assert_eq!(slots.len(), 3);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    #[cfg_attr(miri, ignore)] // opens sockets, which Miri does not model
+    fn the_calling_thread_hears_of_connections_only_on_listeners_no_worker_has() {
+        let listener = crate::listen::bind_tcp("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let help = help::Help::new(mio::net::TcpListener::from_std(listener)).expect("help");
+        let claimed: Vec<_> = std::iter::from_fn(|| help.claim(3)).collect();
+        // Enough clients that each of the three listeners gets some.
+        let clients: Vec<_> = (0..90)
+            .map(|_| TcpStream::connect(addr).expect("connect"))
+            .collect();
+        assert!(!watched_is_ready(&help));
+        help.release(&claimed[2]);
+        assert!(watched_is_ready(&help));
+        let waiting = std::iter::from_fn(|| match take(claimed[2].listener()) {
+            Taken::One(accepted) => Some(accepted),
+            _ => None,
+        })
+        .count();
+        assert!(waiting > 0 && waiting < clients.len());
+        assert!(!watched_is_ready(&help));
+        // One that arrives later is announced as well.
+        let later: Vec<_> = (0..30)
+            .map(|_| TcpStream::connect(addr).expect("connect"))
+            .collect();
+        assert!(watched_is_ready(&help));
+        drop((clients, later));
     }
 
     #[test]
@@ -1083,13 +1121,12 @@ mod tests {
         let live = Arc::new(AtomicUsize::new(0));
         let open = Arc::clone(&live);
         let _ = crate::sched_global::spawn(Box::new(move || {
-            let listener = mio::net::TcpListener::from_std(
+            let mut listener = mio::net::TcpListener::from_std(
                 crate::listen::bind_tcp("127.0.0.1:0").expect("bind"),
             );
             // A worker's poller exists once one of its goroutines needs it, as
             // accepting does.
-            let mut source = source(&listener);
-            let registration = crate::netpoll::Registration::new(&mut source).expect("register");
+            let registration = crate::netpoll::Registration::new(&mut listener).expect("register");
             let addr = listener.local_addr().expect("addr");
             let index = crate::sched::multi::current_worker_index().expect("on a worker");
             let desk = crate::netpoll::worker_poller(index)
@@ -1103,7 +1140,7 @@ mod tests {
                 Seat::new(LiveConn(Arc::clone(&open)))
                     .serve_at(desk, Box::new(Unserved { accepted, serve }));
             }
-            registration.deregister(&mut source);
+            registration.deregister(&mut listener);
         }));
         let servers: std::collections::BTreeSet<_> = (0..CONNECTIONS)
             .map(|_| rx.recv().expect("every connection is served"))

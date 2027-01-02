@@ -82,6 +82,28 @@ pub(crate) fn receiver_owners(
     checker.collect_receiver_owners(source)
 }
 
+/// Whether one of `calls` is written inside `item`.
+fn holds_a_call_of(item: &Item, calls: &HashSet<NodeId>) -> bool {
+    struct Search<'a> {
+        calls: &'a HashSet<NodeId>,
+        found: bool,
+    }
+    impl gossamer_ast::visitor::Visitor for Search<'_> {
+        fn visit_expr(&mut self, expr: &Expr) {
+            self.found = self.found || self.calls.contains(&expr.id);
+            if !self.found {
+                gossamer_ast::visitor::walk_expr(self, expr);
+            }
+        }
+    }
+    let mut search = Search {
+        calls,
+        found: false,
+    };
+    gossamer_ast::visitor::Visitor::visit_item(&mut search, item);
+    search.found
+}
+
 /// Typechecks generated REPL inspection programs.
 ///
 /// Normal user code rejects reads through an owner while a named `&mut`
@@ -109,7 +131,9 @@ impl TypeChecker<'_> {
         self.assoc = gossamer_ast::AssocIndex::build(source);
         self.collect_signatures(&source.items);
         for item in &source.items {
-            self.check_item(item);
+            if holds_a_call_of(item, &self.receiver_owner_watch) {
+                self.check_item(item);
+            }
         }
         self.receiver_owners
     }
@@ -1212,6 +1236,12 @@ struct TypeChecker<'a> {
     /// trait names. After a call's parameters resolve to concrete types,
     /// each bound is checked against [`Self::trait_impl_types`].
     fn_param_bounds: HashMap<gossamer_resolve::DefId, Vec<Vec<String>>>,
+    /// The `where` predicates of a function on types that are not its own
+    /// parameters (`where Post: Default`), which each call must satisfy.
+    fn_type_bounds: HashMap<gossamer_resolve::DefId, Vec<(Ty, Vec<String>)>>,
+    /// The enclosing function's entry of `fn_type_bounds`. Its own callers
+    /// answer for these, so its body takes them as given.
+    current_type_bounds: Vec<(Ty, Vec<String>)>,
     /// A generic function's associated-type equality constraints
     /// (`S: Source<Out = T>`): the constrained parameter's position, the
     /// associated type's name, and the type it equals, in the function's
@@ -1687,6 +1717,8 @@ impl<'a> TypeChecker<'a> {
             method_own_bounds: HashMap::new(),
             method_own_param_types: HashMap::new(),
             fn_param_bounds: HashMap::new(),
+            fn_type_bounds: HashMap::new(),
+            current_type_bounds: Vec::new(),
             fn_assoc_constraints: HashMap::new(),
             method_assoc_constraints: HashMap::new(),
             adt_param_bounds: HashMap::new(),
@@ -2176,6 +2208,28 @@ impl<'a> TypeChecker<'a> {
             return;
         };
         self.check_bound_vars(&bounds, vars, span);
+    }
+
+    /// Checks the `where` predicates `def` declares on types that are not its
+    /// own parameters, except the ones the enclosing function declares too.
+    fn check_type_bounds(&mut self, def: gossamer_resolve::DefId, span: Span) {
+        let Some(bounds) = self.fn_type_bounds.get(&def).cloned() else {
+            return;
+        };
+        for (ty, wanted) in bounds {
+            let Some(ty_name) = self.concrete_type_name(ty) else {
+                continue;
+            };
+            for bound in &wanted {
+                let given = self.current_type_bounds.iter().any(|(have, bounds)| {
+                    bounds.contains(bound)
+                        && self.concrete_type_name(*have).as_ref() == Some(&ty_name)
+                });
+                if !given && !self.bound_is_satisfied(bound, &ty_name) {
+                    self.report_unsatisfied_bound(bound, &ty_name, span);
+                }
+            }
+        }
     }
 
     /// Checks each type `vars` instantiates against the bounds `bounds`

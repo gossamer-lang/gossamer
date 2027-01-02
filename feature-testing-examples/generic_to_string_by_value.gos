@@ -1,0 +1,32 @@
+// A generic function renders the value it is given, whichever types of the
+// program have a `to_string` or a `clone` of their own.
+use std::encoding::json
+
+struct Tag {
+    n: i64
+
+    fn to_string(&self) -> String { f"tag {self.n}" }
+}
+
+fn text_of<T: Display>(x: T) -> String { x.to_string() }
+
+fn joined<T: Display>(xs: [T]) -> String {
+    let mut out = ""
+    for x in xs { out += x.to_string() }
+    out
+}
+
+fn main() {
+    println(Tag { n: 1 }.to_string())
+    println(text_of(Tag { n: 2 }))
+    println(text_of('c'))
+    println(text_of(7))
+    println(text_of(2.5))
+    println(text_of(true))
+    println(text_of("s"))
+    println(joined([1, 2, 3]))
+    println(joined(["a", "b"]))
+    println("abc".chars().rev().collect::<String>())
+    let doc = json::parse("{\"a\": 1, \"a\": 2}", duplicate_keys: json::DuplicateKeys::UseLast)
+    println(f"{doc.is_ok()} {"日本".chars().collect::<String>()}")
+}

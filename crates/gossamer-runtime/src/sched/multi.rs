@@ -1228,6 +1228,16 @@ impl MultiScheduler {
         self.inner.live_workers.load(Ordering::Relaxed)
     }
 
+    /// Whether worker `index` is parked.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn worker_parked(&self, index: usize) -> bool {
+        self.inner
+            .workers
+            .lock()
+            .get(index)
+            .is_some_and(|slot| slot.parked.load(Ordering::Acquire))
+    }
+
     fn try_spawn_as<T: SchedTask + 'static>(
         &self,
         task: T,

@@ -550,11 +550,8 @@ fn utf8_offset_of_char(bytes: &[u8], from_byte: usize, steps: usize) -> Option<u
 unsafe fn typed_str_char_len(s: *const c_char) -> usize {
     // SAFETY: this `unsafe fn`'s caller passes `s` live or null, which `typed_str_cap` accepts.
     if let Some(cap) = unsafe { typed_str_cap(s) } {
-        // SAFETY: the string's capacity is `cap` (read above), so its index footer follows the
-        // `cap + 1` content bytes inside the allocation.
-        let footer = unsafe { s.cast::<u8>().add(cap + 1).cast::<u32>() };
-        // SAFETY: `footer` addresses the footer's first word.
-        let char_len = unsafe { footer.read_unaligned() };
+        // SAFETY: `s` is a live string body whose capacity is `cap` (read above).
+        let char_len = unsafe { settled_index(s, cap) };
         if char_len == STR_INDEX_ASCII {
             // SAFETY: this `unsafe fn`'s caller passes `s` live or null, which `typed_str_bytes`
             // accepts.
@@ -577,8 +574,8 @@ unsafe fn typed_str_char_boundary(s: *const c_char, index: usize) -> Option<usiz
         // SAFETY: the string's capacity is `cap` (read above), so its index footer follows the
         // `cap + 1` content bytes inside the allocation.
         let footer = unsafe { s.cast::<u8>().add(cap + 1).cast::<u32>() };
-        // SAFETY: `footer` addresses the footer's first word.
-        let raw_char_len = unsafe { footer.read_unaligned() };
+        // SAFETY: as above.
+        let raw_char_len = unsafe { settled_index(s, cap) };
         if raw_char_len == STR_INDEX_ASCII {
             // SAFETY: this `unsafe fn`'s caller passes `s` live or null, which `typed_str_bytes`
             // accepts.
@@ -681,6 +678,15 @@ const STR_INDEX_STRIDE: usize = gossamer_abi::string_layout::INDEX_STRIDE;
 /// index otherwise costs on every allocation and every append.
 pub(crate) const STR_INDEX_ASCII: u32 = gossamer_abi::string_layout::INDEX_ASCII;
 
+/// Character-count sentinel meaning the content is UTF-8 whose index has not
+/// been built: see [`index_when_read`].
+const STR_INDEX_DEFERRED: u32 = gossamer_abi::string_layout::INDEX_DEFERRED;
+
+/// Content at least this long is indexed by the first read that needs the
+/// index. Much text that long is read, compared, or sent by its bytes alone,
+/// and the index is a pass over all of it.
+const DEFERRED_INDEX_BYTES: usize = 256;
+
 #[inline]
 const fn str_index_slots(cap: usize) -> usize {
     cap / STR_INDEX_STRIDE + 2
@@ -707,7 +713,7 @@ unsafe fn rebuild_str_index(s: *mut c_char, len: usize, cap: usize) {
         unsafe { footer.write_unaligned(u32::MAX) };
     } else {
         // SAFETY: `bytes` is UTF-8 (checked above), and `footer` is its body's index.
-        unsafe { index_wide_content(bytes, footer) };
+        unsafe { index_when_read(bytes, footer) };
     }
 }
 
@@ -753,7 +759,63 @@ unsafe fn index_utf8_content(s: *mut c_char, len: usize, cap: usize) {
         unsafe { footer.write_unaligned(STR_INDEX_ASCII) };
     } else {
         // SAFETY: `bytes` is UTF-8 (this `unsafe fn`'s caller), and `footer` is its body's index.
-        unsafe { index_wide_content(bytes, footer) };
+        unsafe { index_when_read(bytes, footer) };
+    }
+}
+
+/// Builds the index of `s` if that was left to its first read, before another
+/// goroutine can read the string too.
+///
+/// # Safety
+///
+/// `s` is null or a live string body that only this goroutine reaches.
+pub(crate) unsafe fn settle_before_sharing(s: *const c_char) {
+    // SAFETY: this function's contract.
+    unsafe {
+        if let Some(cap) = typed_str_cap(s) {
+            settled_index(s, cap);
+        }
+    }
+}
+
+/// Writes the character index of UTF-8 `bytes` that are not all ASCII, or
+/// leaves a long one to [`settled_index`].
+///
+/// # Safety
+///
+/// As [`index_wide_content`].
+#[inline]
+unsafe fn index_when_read(bytes: &[u8], footer: *mut u32) {
+    // SAFETY: this function's contract.
+    unsafe {
+        if bytes.len() < DEFERRED_INDEX_BYTES {
+            index_wide_content(bytes, footer);
+        } else {
+            footer.write_unaligned(STR_INDEX_DEFERRED);
+        }
+    }
+}
+
+/// The first word of the index of the string body `s`, its index built now if
+/// that was left to the first read.
+///
+/// A string's index is only deferred while one goroutine can reach it:
+/// [`gos_rt_str_mark_shared`] settles it before another one can.
+///
+/// # Safety
+///
+/// `s` is a live string body of capacity `cap`.
+#[inline]
+unsafe fn settled_index(s: *const c_char, cap: usize) -> u32 {
+    // SAFETY: the index footer follows the `cap + 1` content bytes inside the allocation.
+    unsafe {
+        let footer = s.cast::<u8>().add(cap + 1).cast::<u32>();
+        let first = footer.read_unaligned();
+        if first != STR_INDEX_DEFERRED {
+            return first;
+        }
+        index_wide_content(typed_str_bytes(s), footer.cast_mut());
+        footer.read_unaligned()
     }
 }
 
@@ -857,6 +919,13 @@ unsafe fn extend_str_index(s: *mut c_char, old_len: usize, added: &[u8], cap: us
         // SAFETY: this `unsafe fn`'s caller passes `s` a body of capacity `cap` holding `old_len
         // + added.len()` content bytes.
         unsafe { rebuild_str_index(s, old_len + added.len(), cap) };
+        return;
+    }
+    if old_chars == STR_INDEX_DEFERRED {
+        if std::str::from_utf8(added).is_err() {
+            // SAFETY: `footer` addresses the footer's first word.
+            unsafe { footer.write_unaligned(u32::MAX) };
+        }
         return;
     }
     if old_chars == STR_INDEX_ASCII {
@@ -1349,6 +1418,14 @@ pub(crate) const fn prefixed_block_len(content_len: usize) -> usize {
 /// fresh string belongs to the region, so those cases copy.
 pub(crate) fn string_from_prefixed(buf: Vec<u8>) -> *mut c_char {
     known_from_prefixed(buf, KnownText::Unchecked)
+}
+
+/// [`string_from_prefixed`] for content the caller knows is UTF-8.
+///
+/// # Safety
+/// `buf[BODY_PREFIX_BYTES..]` is UTF-8.
+pub(crate) unsafe fn utf8_string_from_prefixed(buf: Vec<u8>) -> *mut c_char {
+    known_from_prefixed(buf, KnownText::Utf8)
 }
 
 /// [`string_from_prefixed`] for content that must be UTF-8, or the buffer back
@@ -2086,6 +2163,8 @@ pub unsafe extern "C" fn gos_rt_str_clone(s: *const c_char) -> *const c_char {
 /// `s` is null or a live string body.
 pub(crate) unsafe fn gos_rt_str_mark_shared(s: *const c_char) {
     // SAFETY: `s` is null or a live string body (this `unsafe fn`'s contract).
+    unsafe { settle_before_sharing(s) };
+    // SAFETY: `s` is null or a live string body (this `unsafe fn`'s contract).
     let managed = unsafe { typed_managed_string_owner(s) }.is_some()
         // SAFETY: a managed string's tag byte precedes its body.
         && unsafe { *s.cast::<u8>().sub(1) == STR_BUILDER_TAG };
@@ -2164,6 +2243,8 @@ pub(crate) unsafe fn held_bytes(s: *const c_char) -> usize {
 ///
 /// `s` is a live string.
 pub(crate) unsafe fn str_pin(s: *const c_char) {
+    // SAFETY: `s` is null or a live string body (this `unsafe fn`'s contract).
+    unsafe { settle_before_sharing(s) };
     if !is_managed_string(s) {
         return;
     }
@@ -5842,6 +5923,126 @@ mod ascii_text_tests {
                 assert!(!is_ascii_text(&bytes), "byte {at} of {len}");
                 bytes[at] = b'a';
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod deferred_index_tests {
+    use super::*;
+
+    /// Text of one-, two-, three-, and four-byte characters past the length
+    /// that defers its index.
+    fn long_text() -> String {
+        "aé日🚀 plain ".repeat(40)
+    }
+
+    /// The first word of `s`'s index, as it is.
+    fn index_word(s: *const c_char) -> u32 {
+        // SAFETY: every caller passes a live string body.
+        unsafe {
+            let cap = typed_str_cap(s).expect("a string body");
+            s.cast::<u8>().add(cap + 1).cast::<u32>().read_unaligned()
+        }
+    }
+
+    /// Checks every character read of `s` against `text`.
+    fn reads_as(s: *const c_char, text: &str) {
+        // SAFETY: every caller passes a live string body.
+        unsafe {
+            assert_eq!(typed_str_bytes(s), text.as_bytes());
+            let offsets: Vec<usize> = text.char_indices().map(|(at, _)| at).collect();
+            for (at, &offset) in offsets.iter().enumerate() {
+                assert_eq!(
+                    typed_str_char_boundary(s, at),
+                    Some(offset),
+                    "character {at}"
+                );
+            }
+            assert_eq!(gos_rt_str_len(s), offsets.len() as i64);
+            assert_eq!(typed_str_char_boundary(s, offsets.len()), Some(text.len()));
+            assert_eq!(typed_str_char_boundary(s, offsets.len() + 1), None);
+        }
+    }
+
+    #[test]
+    fn long_text_is_indexed_by_its_first_character_read() {
+        let text = long_text();
+        let s = alloc_cstring(text.as_bytes());
+        assert_eq!(index_word(s), STR_INDEX_DEFERRED);
+        // SAFETY: `s` is the live string made above, freed once.
+        unsafe {
+            assert!(typed_str_known_utf8(s));
+            assert!(!typed_str_is_ascii(s));
+            reads_as(s, &text);
+            assert_eq!(index_word(s), text.chars().count() as u32);
+            gos_rt_str_free(s);
+        }
+        let short = alloc_cstring("é".repeat(20).as_bytes());
+        assert_eq!(index_word(short), 20);
+        // SAFETY: as above.
+        unsafe { gos_rt_str_free(short) };
+    }
+
+    #[test]
+    fn text_that_grows_or_shrinks_before_it_is_read_reads_right() {
+        let mut text = long_text();
+        // SAFETY: each call takes the string the one before returned.
+        unsafe {
+            let mut s = alloc_cstring(text.as_bytes());
+            for piece in ["x", "ü", " a longer piece of plain text", "日本🚀"] {
+                let added = alloc_cstring(piece.as_bytes());
+                s = gos_rt_str_concat_drop_a(s, added);
+                gos_rt_str_free(added);
+                text.push_str(piece);
+            }
+            reads_as(s, &text);
+            gos_rt_str_free(s);
+
+            let s = alloc_cstring(text.as_bytes());
+            let s = gos_rt_str_truncate(s, 300);
+            let mut end = 300;
+            while !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            reads_as(s, &text[..end]);
+            gos_rt_str_free(s);
+        }
+    }
+
+    #[test]
+    fn sharing_or_pinning_text_builds_its_index_first() {
+        let text = long_text();
+        let count = text.chars().count() as u32;
+        // SAFETY: the strings made here are live until freed once below; a pinned one stays.
+        unsafe {
+            let shared = alloc_cstring(text.as_bytes());
+            gos_rt_str_mark_shared(shared);
+            assert_eq!(index_word(shared), count);
+            let address = shared as usize;
+            std::thread::scope(|scope| {
+                for _ in 0..4 {
+                    scope.spawn(|| reads_as(address as *const c_char, &text));
+                }
+            });
+            gos_rt_str_free(shared);
+
+            let pinned = alloc_cstring(text.as_bytes());
+            str_pin(pinned);
+            assert_eq!(index_word(pinned), count);
+        }
+    }
+
+    #[test]
+    fn bytes_that_are_not_text_are_never_deferred() {
+        let mut bytes = long_text().into_bytes();
+        bytes.push(0xff);
+        let s = alloc_cstring(&bytes);
+        assert_eq!(index_word(s), u32::MAX);
+        // SAFETY: `s` is the live string made above, freed once.
+        unsafe {
+            assert!(!typed_str_known_utf8(s));
+            gos_rt_str_free(s);
         }
     }
 }

@@ -131,6 +131,7 @@ impl<'a> Builder<'a> {
             unwind: None,
             declared_orders: std::cell::RefCell::default(),
             key_enclosing: std::cell::RefCell::default(),
+            key_flat_enclosing: std::cell::RefCell::default(),
             running_defers: Vec::new(),
             in_unwind_pad: 0,
         }
@@ -1033,15 +1034,24 @@ impl<'a> Builder<'a> {
             // variant leaves the regions it does not use zeroed, so equal
             // values have equal words.
             TyKind::Adt { .. } if self.tcx.is_flat_enum_ty(ty) => {
+                // An enum stored by value that holds itself in a sequence
+                // would spell its own layout inside itself without end. It
+                // has no descriptor, and is compared element by element.
+                if self.key_flat_enclosing.borrow().contains(&ty) {
+                    return false;
+                }
                 let regions = self
                     .tcx
                     .flat_enum_layout(ty)
                     .map(|layout| layout.regions.clone())
                     .unwrap_or_default();
                 out.push('s');
-                regions
+                self.key_flat_enclosing.borrow_mut().push(ty);
+                let described = regions
                     .iter()
-                    .all(|region| self.append_key_descriptor(*region, out, boxed))
+                    .all(|region| self.append_key_descriptor(*region, out, boxed));
+                self.key_flat_enclosing.borrow_mut().pop();
+                described
             }
             // An enum held as a counted node is one `T` slot. The layouts of
             // its variants follow as a `B` slot's payload does, one each.

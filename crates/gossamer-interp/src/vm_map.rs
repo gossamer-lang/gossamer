@@ -215,15 +215,6 @@ impl VmMap {
         self.remove_entry(key).map(|(_, v)| v)
     }
 
-    /// Removes the entry under `key`, keeping a `Map`'s other entries in the
-    /// order they were added.
-    pub fn shift_remove(&mut self, key: &MapKey) -> Option<Value> {
-        match self {
-            Self::Hash(h) => h.shift_remove(key),
-            Self::Tree(..) => self.remove(key),
-        }
-    }
-
     /// [`VmMap::remove`], answering the stored key too.
     pub fn remove_entry(&mut self, key: &MapKey) -> Option<(MapKey, Value)> {
         match self {

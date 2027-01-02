@@ -1639,6 +1639,74 @@ fn uses_keep_elements(
     definitions <= 1
 }
 
+/// Whether the element the call ending block `read` takes out of a container is
+/// used once, by the call ending the next block, which only looks at it:
+/// `json::len(rows[i])`. Nothing between the two can change the container, so
+/// the element is still in it.
+fn element_only_looked_at(body: &Body, read: usize) -> bool {
+    let Terminator::Call {
+        destination,
+        target: Some(next),
+        ..
+    } = &body.blocks[read].terminator
+    else {
+        return false;
+    };
+    let element = destination.local;
+    let using = next.as_u32() as usize;
+    let Some(block) = body.blocks.get(using) else {
+        return false;
+    };
+    let Terminator::Call {
+        callee: Operand::Const(ConstValue::Str(name)),
+        args,
+        destination: answer,
+        ..
+    } = &block.terminator
+    else {
+        return false;
+    };
+    let plain = |stmt: &Statement| match &stmt.kind {
+        StatementKind::Assign { rvalue, .. } => !matches!(rvalue, Rvalue::CallIntrinsic { .. }),
+        StatementKind::Nop => true,
+        _ => false,
+    };
+    let names = |operand: &Operand| matches!(operand, Operand::Copy(p) if p.local == element);
+    looks_at_json(name)
+        && answer.local != element
+        && args.iter().filter(|arg| names(arg)).count() == 1
+        && block.stmts.iter().all(plain)
+        && body.blocks.iter().enumerate().all(|(index, other)| {
+            other
+                .stmts
+                .iter()
+                .all(|stmt| !crate::opt::stmt_mentions_local(stmt, element))
+                && (index == using
+                    || index == read
+                    || !crate::opt::term_mentions_local(&other.terminator, element))
+        })
+}
+
+/// Whether the runtime entry `name` reads the `json::Value` it is given and
+/// keeps nothing of it: what it returns is a number, a flag, or a copy.
+fn looks_at_json(name: &str) -> bool {
+    matches!(
+        name,
+        "gos_rt_json_len"
+            | "gos_rt_json_len_opt"
+            | "gos_rt_json_is_null"
+            | "gos_rt_json_as_i64"
+            | "gos_rt_json_as_i64_opt"
+            | "gos_rt_json_as_u64_opt"
+            | "gos_rt_json_as_f64"
+            | "gos_rt_json_as_f64_opt"
+            | "gos_rt_json_as_bool"
+            | "gos_rt_json_as_bool_opt"
+            | "gos_rt_json_as_str"
+            | "gos_rt_json_as_str_opt"
+    )
+}
+
 /// Gives a `json::Value` read out of a container a new handle when the frame
 /// may take that element out of the container afterwards.
 ///
@@ -1685,7 +1753,7 @@ fn own_elements_of_written_containers(
         let kept = *keeps
             .entry(container.local)
             .or_insert_with(|| container_keeps_its_elements(body, tcx, callees, container.local));
-        if !kept {
+        if !kept && !element_only_looked_at(body, bi) {
             sites.push(bi);
         }
     }

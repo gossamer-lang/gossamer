@@ -1020,6 +1020,11 @@ const SPECS: &[Spec] = &[
     spec("feature-testing-examples/mut_params_keep_their_values.gos"),
     // Recursion past the first stack with parameters the function never reads.
     spec("feature-testing-examples/deep_recursion_unread_params.gos"),
+    // An enum stored by value that holds itself through a list and a map:
+    // its equality and its traversal on every tier.
+    spec("feature-testing-examples/enum_holding_itself_in_list_and_map.gos"),
+    // `()` compares equal inside a `Result`, an `Option`, and a tuple.
+    spec("feature-testing-examples/carrier_unit_equality.gos"),
     // Two ranges of lists compared with `==`, which reads both in place.
     spec("feature-testing-examples/range_equality_in_place.gos"),
     // A list, map, tuple, struct, or enum whose elements hold a map or a set
@@ -2995,6 +3000,9 @@ const SPECS: &[Spec] = &[
     spec("feature-testing-examples/body_listed_iterator.gos"),
     spec("feature-testing-examples/lent_parameter_shares.gos"),
     spec("feature-testing-examples/json_rebuilt_values.gos"),
+    spec("feature-testing-examples/json_changed_in_place.gos"),
+    spec("feature-testing-examples/generic_to_string_by_value.gos"),
+    spec("feature-testing-examples/default_arguments_by_receiver.gos"),
     spec("feature-testing-examples/json_results_with_struct_errors.gos"),
     Spec {
         allow_nonzero: true,

@@ -1,0 +1,58 @@
+// An enum that holds itself through both a list and a map compares, counts,
+// and prints alike on every tier.
+enum Tree {
+    Leaf(i64)
+    Text(String)
+    List(Vec<Tree>)
+    Named(Map<String, Tree>)
+}
+
+fn count(t: Tree) -> i64 {
+    match t {
+        Tree::List(items) => {
+            let mut n = 1
+            for item in items { n += count(item) }
+            n
+        }
+        Tree::Named(members) => {
+            let mut n = 1
+            for key in members.keys() { n += count(members[key]) }
+            n
+        }
+        _ => 1
+    }
+}
+
+fn sample(last: i64) -> Tree {
+    Tree::List(#[
+        Tree::Leaf(1)
+        Tree::Named({ "a": Tree::Text("x"), "b": Tree::List(#[Tree::Leaf(2), Tree::Leaf(last)]) })
+    ])
+}
+
+// Built, compared, and dropped inside one call that takes and answers numbers.
+fn leaves_alike(n: i64) -> i64 {
+    let mut alike = 0
+    for i in 0..n {
+        let a = Tree::List(#[Tree::Leaf(i), Tree::Text("x")])
+        let b = Tree::List(#[Tree::Leaf(i % 3), Tree::Text("x")])
+        if a == b { alike += 1 }
+    }
+    alike
+}
+
+fn main() {
+    let a = sample(3)
+    let b = sample(3)
+    let c = sample(4)
+    println(count(a))
+    println(a == b)
+    println(a == c)
+    println(a != c)
+    let mut held: Map<String, Tree> = {}
+    held["first"] = a
+    held["second"] = c
+    println(held["first"] == b)
+    println(held["second"] == b)
+    println(leaves_alike(10))
+}

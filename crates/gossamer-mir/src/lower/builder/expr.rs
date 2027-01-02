@@ -3477,6 +3477,16 @@ impl<'a> Builder<'a> {
         };
         let ty = peel(self, ty);
         let lhs_ty = peel(self, self.locals[lhs_local.0 as usize].ty);
+        // `()` has one value, and its locals hold no slot to compare.
+        if matches!(self.tcx.kind_of(ty), TyKind::Unit) {
+            let cmp = self.fresh(bool_ty);
+            self.emit_assign(
+                Place::local(cmp),
+                Rvalue::Use(Operand::Const(ConstValue::Bool(true))),
+                span,
+            );
+            return cmp;
+        }
         // Each side is the address of the value its node holds.
         if let Some(payload) = self.tcx.frozen_payload(ty)
             && let Some(desc) = self.ordering_stream(payload)

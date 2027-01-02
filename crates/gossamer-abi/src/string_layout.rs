@@ -46,6 +46,9 @@ pub const BODY_ADDR_MASK: u64 = 7;
 pub const INDEX_ASCII: u32 = u32::MAX - 1;
 /// Character-count sentinel meaning the index has not been computed.
 pub const INDEX_UNSET: u32 = u32::MAX;
+/// Character-count sentinel meaning the content is UTF-8 that is not all
+/// ASCII, and the index is built by the first read that needs it.
+pub const INDEX_DEFERRED: u32 = u32::MAX - 2;
 /// Characters per block in the non-ASCII index.
 pub const INDEX_STRIDE: usize = 32;
 
